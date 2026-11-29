@@ -407,3 +407,53 @@ def test_location_check_looks_at_every_enclosing_checkout(repo, tmp_path):
     fresh.mkdir()
     git(fresh, "init", "-q")
     assert peer.location_allowed(str(fresh)) is True
+
+
+def test_chat_review_sends_earlier_turns_and_this_turns_tool_output(repo, tmp_path, monkeypatch, capsys):
+    sent = []
+    monkeypatch.setattr(peer, "ask_peer", lambda name, instructions, content, use, author:
+                        sent.append(content) or APPROVE)
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text("\n".join(json.dumps(line) for line in [
+        {"type": "user", "message": {"role": "user", "content": "Should I run the install on this Mac?"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "Run claude plugin install smart-agents@smart-agents on this Mac?"}]}},
+        {"type": "user", "message": {"role": "user", "content": "Yes, install here"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "claude plugin list"}}]}},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": "smart-agents@smart-agents Status: enabled"}]}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": LONG_ANSWER}]}},
+    ]))
+    run_stop(monkeypatch, capsys, "claude", {
+        "cwd": str(tmp_path), "session_id": "c", "transcript_path": str(transcript)})
+    assert len(sent) == 1
+    content = sent[0]
+    assert "Should I run the install on this Mac?" in content        # earlier turn
+    assert "claude plugin list" in content                           # tool call this turn
+    assert "Status: enabled" in content                              # tool output this turn
+    assert content.index("EARLIER CONVERSATION") < content.index("Yes, install here")
+    assert content.rstrip().endswith(LONG_ANSWER.strip())
+
+
+def test_codex_tool_calls_count_as_turn_evidence(tmp_path):
+    transcript = tmp_path / "rollout.jsonl"
+    transcript.write_text("\n".join(json.dumps(line) for line in [
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "Is CI green?"}]}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+            "arguments": "{\"command\": [\"gh\", \"pr\", \"checks\"]}"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "output": "test pass"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Yes, CI passed."}]}},
+    ]))
+    context = peer.chat_context(str(transcript))
+    assert "gh" in context["evidence"] and "test pass" in context["evidence"]
+    assert context["prompt"] == "Is CI green?" and context["answer"] == "Yes, CI passed."
+
+
+def test_pasted_text_counts_as_the_persons_request(tmp_path):
+    pasted = "<pasted_content id=\"a1\">\nMerge PR 4, then install the plugin.\n</pasted_content id=\"a1\">"
+    transcript = claude_transcript(tmp_path / "t.jsonl", pasted, LONG_ANSWER)
+    assert peer.last_turn(str(transcript))[0] == pasted

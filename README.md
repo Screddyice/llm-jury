@@ -349,6 +349,23 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   no file, or an empty list, the hooks review nothing.
 - `chatReview` is optional. `false` turns off end-of-turn review of chats; `minAnswerChars`
   sets the shortest answer worth reviewing (200 when unset).
+
+A chat review used to send the reviewer only the person's last message and the agent's
+final answer. Any answer that leaned on an earlier turn or on a command the agent had just
+run then came back flagged as unsupported. The reviewer now also gets:
+
+- the earlier conversation, newest kept, up to about 12,000 characters, with injected
+  reminders and context left out;
+- every tool call and result between the last request and the answer (Claude Code
+  `tool_use`/`tool_result`, Codex `function_call`/`function_call_output`), each cut to
+  1,500 characters and about 10,000 in all, plus any notes the agent wrote mid-turn;
+- a message that is only pasted text (Claude Code desktop's `<pasted_content>`), which
+  counts as the person's request instead of being skipped like a reminder.
+
+The reviewer is told to accept a claim the shown context backs, and not to flag a claim
+only because its basis was cut from what it sees. The hook still skips the review when
+anything it would send matches a secret pattern, and the tool output it sends now counts
+toward that check.
 - `claudeConfigDir` is optional. It picks the Claude profile the reviewer runs under;
   without it the reviewer uses the caller's own profile.
 - `cursorSecondary` is optional: an alternate Cursor login used through T3 when the
