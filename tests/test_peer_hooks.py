@@ -457,3 +457,11 @@ def test_pasted_text_counts_as_the_persons_request(tmp_path):
     pasted = "<pasted_content id=\"a1\">\nMerge PR 4, then install the plugin.\n</pasted_content id=\"a1\">"
     transcript = claude_transcript(tmp_path / "t.jsonl", pasted, LONG_ANSWER)
     assert peer.last_turn(str(transcript))[0] == pasted
+
+
+def test_request_after_a_leading_reminder_is_kept(tmp_path):
+    message = "<system-reminder>\nproject rules\n</system-reminder>\n<pasted_content id=\"b\">\nMerge PR 4.\n</pasted_content id=\"b\">"
+    transcript = claude_transcript(tmp_path / "t.jsonl", message, LONG_ANSWER)
+    prompt = peer.last_turn(str(transcript))[0]
+    assert "Merge PR 4." in prompt and "project rules" not in prompt
+    assert peer.prompt_text("<system-reminder>only a reminder</system-reminder>") is None

@@ -359,8 +359,9 @@ run then came back flagged as unsupported. The reviewer now also gets:
 - every tool call and result between the last request and the answer (Claude Code
   `tool_use`/`tool_result`, Codex `function_call`/`function_call_output`), each cut to
   1,500 characters and about 10,000 in all, plus any notes the agent wrote mid-turn;
-- a message that is only pasted text (Claude Code desktop's `<pasted_content>`), which
-  counts as the person's request instead of being skipped like a reminder.
+- the person's own text when it shares a message with `<system-reminder>` blocks or arrives as
+  Claude Code desktop's `<pasted_content>`. Before, a message that began with a tag was
+  skipped whole, so a pasted request disappeared along with the reminders around it.
 
 The reviewer is told to accept a claim the shown context backs, and not to flag a claim
 only because its basis was cut from what it sees. The hook still skips the review when

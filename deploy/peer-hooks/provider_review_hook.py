@@ -65,6 +65,8 @@ CHAT_TOOL_ITEM_CHARS = 1500
 USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
 # Claude Code desktop wraps text the person pasted; it is still the person's message.
 PASTED = re.compile(r"^\s*<pasted_content\b")
+# Reminders Claude Code puts in front of, or around, the person's own text.
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 
 
 def emit(message):
@@ -288,6 +290,9 @@ def prompt_text(text):
     query = USER_QUERY.search(text)
     if query:
         return query.group(1).strip() or None
+    text = REMINDER.sub("", text).strip()
+    if not text:
+        return None
     if PASTED.match(text):
         return text
     return None if text.lstrip().startswith("<") else text
