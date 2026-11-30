@@ -400,12 +400,24 @@ any file there that is not executable.
 
 | Author | Review chain | Question chain |
 |---|---|---|
-| Claude | Codex → Cursor → Grok | Codex → Grok → Cursor |
-| Cursor | Claude → Codex | Claude → Codex |
-| Codex | Claude → Cursor | Claude → Cursor |
-| Grok | Claude → Codex | Claude → Codex |
+| Claude | Codex → Cursor → Devin → Grok | Codex → Grok → Cursor → Devin |
+| Cursor | Claude → Codex → Devin | Claude → Codex → Devin |
+| Codex | Claude → Cursor → Devin | Claude → Cursor → Devin |
+| Grok | Claude → Codex → Devin | Claude → Codex → Devin |
 
-Cursor defaults to `composer-2.5` and Grok to `grok-4.7`, because Cursor plans without
+No author ever reviews its own work: an author is dropped from its own chain, even when the
+config file lists it.
+
+Devin answers through the Devin CLI that Screddy's IDE installs when you add Devin as a
+provider there (the newest `~/.screddys-ide/tools/devin/<version>/<platform>/bin/devin`).
+Without that, the hook uses a `devin` on `PATH` or in `~/.local/bin`. It runs Devin in print
+mode in an empty scratch folder with `--permission-mode auto` (only read-only tools are
+approved) and `--sandbox`, and defaults to Devin's own `swe-2-flash-medium` model, so a
+Claude author is never checked by a Claude model through Devin. Sign in once in the IDE or
+with `devin auth login`. Devin's very first run on a machine may add a PATH block to
+`~/.zshrc`; later runs leave it alone. In live testing a review took about 8 seconds.
+
+Cursor defaults to `composer-2.5`, Grok to `grok-4.7` and Devin to `swe-2-flash-medium`, because Cursor plans without
 extra credits include only Composer and Grok models. Codex and Claude use their CLI's
 default model. Override either table in the config file below with `chains` (author →
 use → peer list) and `models` (peer → use → model, or a per-author dict with a

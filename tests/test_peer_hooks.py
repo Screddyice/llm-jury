@@ -194,7 +194,7 @@ def test_unavailable_peer_falls_through_to_the_next(repo, monkeypatch):
     calls = fake_peers(monkeypatch, {"codex": None, "cursor": None, "grok": APPROVE})
     chain = peer.PeerChain("claude")
     result = chain.review("task", "diff", str(repo))
-    assert [c[0] for c in calls] == ["codex", "cursor", "grok"]
+    assert [c[0] for c in calls] == ["codex", "cursor", "devin", "grok"]
     assert result.verdict == "approve" and chain.name == "Grok"
 
 
@@ -204,10 +204,75 @@ def test_no_peer_available_is_an_error_not_an_approval(repo, monkeypatch):
 
 
 def test_each_author_has_its_own_default_order():
-    assert peer.chain("claude", "review") == ["codex", "cursor", "grok"]
-    assert peer.chain("claude", "consult") == ["codex", "grok", "cursor"]
-    assert peer.chain("cursor", "review") == ["claude", "codex"]
-    assert peer.chain("codex", "review") == ["claude", "cursor"]
+    assert peer.chain("claude", "review") == ["codex", "cursor", "devin", "grok"]
+    assert peer.chain("claude", "consult") == ["codex", "grok", "cursor", "devin"]
+    assert peer.chain("cursor", "review") == ["claude", "codex", "devin"]
+    assert peer.chain("codex", "review") == ["claude", "cursor", "devin"]
+    assert peer.chain("grok", "review") == ["claude", "codex", "devin"]
+
+
+def test_no_author_is_ever_its_own_reviewer(repo, tmp_path):
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "chains": {
+        "claude": {"review": ["claude", "devin"]}}})
+    for author in peer.PEER_NAMES:
+        for use in ("review", "consult"):
+            assert author not in peer.chain(author, use)
+    assert peer.chain("claude", "review") == ["devin"]
+
+
+def test_claude_falls_through_to_devin_before_grok(repo, monkeypatch):
+    calls = fake_peers(monkeypatch, {"codex": None, "cursor": None, "devin": REJECT, "grok": APPROVE})
+    chain = peer.PeerChain("claude")
+    result = chain.review("task", "diff", str(repo))
+    assert [c[0] for c in calls] == ["codex", "cursor", "devin"]
+    assert result.verdict == "changes_requested" and chain.name == "Devin"
+
+
+def test_devin_uses_its_own_model_family_by_default():
+    assert peer.model_for("devin", "review", "claude") == "swe-2-flash-medium"
+    assert peer.model_for("devin", "consult", "codex") == "swe-2-flash-medium"
+
+
+def install_devin(home, version):
+    binary = home / ".screddys-ide" / "tools" / "devin" / version / "darwin-aarch64" / "bin" / "devin"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    return binary
+
+
+def test_devin_runs_read_only_from_screddys_ide_newest_install(repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    install_devin(home, "3000.9.1")
+    newest = install_devin(home, "3000.14.2")
+    monkeypatch.setattr(peer, "ROOT", home)
+    monkeypatch.setattr(peer.shutil, "which", lambda _name: None)
+    seen = {}
+
+    def fake_run(command, *, cwd, env=None, text=None, timeout=70):
+        seen.update(command=[str(c) for c in command], cwd=cwd, text=text, timeout=timeout)
+        return subprocess.CompletedProcess(command, 0, json.dumps(REJECT) + "\n", "")
+
+    monkeypatch.setattr(peer, "run", fake_run)
+    scratch = str(tmp_path / "scratch")
+    answer = peer.ask_devin("PROMPT", scratch, "swe-2-flash-medium")
+    assert answer == REJECT
+    command = seen["command"]
+    assert command[0] == str(newest)
+    assert command[command.index("--permission-mode") + 1] == "auto"
+    assert "--sandbox" in command and "-p" in command
+    assert command[command.index("--model") + 1] == "swe-2-flash-medium"
+    assert seen["cwd"] == scratch and seen["text"] == "PROMPT"
+
+
+def test_devin_missing_or_failing_is_unavailable(repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setattr(peer, "ROOT", home)
+    monkeypatch.setattr(peer.shutil, "which", lambda _name: None)
+    assert peer.ask_devin("PROMPT", str(tmp_path), None) is None
+    install_devin(home, "1.0.0")
+    monkeypatch.setattr(peer, "run", lambda command, **kw: subprocess.CompletedProcess(command, 1, "", "no"))
+    assert peer.ask_devin("PROMPT", str(tmp_path), None) is None
 
 
 def test_cursor_defaults_to_a_plan_included_model():
@@ -229,7 +294,7 @@ def test_config_can_override_order_and_models(repo, tmp_path):
         "models": {"cursor": {"review": "my-model"}},
     })
     assert peer.chain("claude", "review") == ["cursor"]
-    assert peer.chain("claude", "consult") == ["codex", "grok", "cursor"]
+    assert peer.chain("claude", "consult") == ["codex", "grok", "cursor", "devin"]
     assert peer.model_for("cursor", "review", "codex") == "my-model"
 
 

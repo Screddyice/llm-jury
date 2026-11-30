@@ -1,4 +1,7 @@
-"""Read-only peer review for local Claude Code, Codex, Cursor and Grok Build Stop hooks."""
+"""Read-only peer review for local Claude Code, Codex, Cursor and Grok Build Stop hooks.
+
+Devin can answer as a peer too, through the Devin CLI that Screddy's IDE installs.
+"""
 
 import json
 import os
@@ -21,6 +24,9 @@ CODEX = "codex"
 # Hooks started by an editor can run with a short PATH, so look where installers put Codex too.
 CODEX_PLACES = (ROOT / ".local/bin/codex", Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex"))
 T3 = ROOT / ".t3/bin/t3"
+# Screddy's IDE installs Devin's CLI per version under its tools folder.
+DEVIN_TOOLS = Path(".screddys-ide/tools/devin")
+DEVIN_FALLBACK = Path(".local/bin/devin")
 REPO_OWNER = re.compile(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/[^/]+$")
 CREDENTIAL_PATH = re.compile(
     r"(?i)(^|/)(\.private|\.env(?:\..*)?|auth\.json|.*credentials.*|.*secrets.*|id_(?:rsa|ed25519))(?:/|$)|\.(?:pem|key|pfx|p12)$"
@@ -123,10 +129,10 @@ def claude_env(env):
 # Who answers each author, in order. A peer that is missing, signed out, times out
 # or returns no usable reply is skipped for the next one.
 DEFAULT_CHAINS = {
-    "claude": {"review": ["codex", "cursor", "grok"], "consult": ["codex", "grok", "cursor"]},
-    "cursor": {"review": ["claude", "codex"], "consult": ["claude", "codex"]},
-    "codex": {"review": ["claude", "cursor"], "consult": ["claude", "cursor"]},
-    "grok": {"review": ["claude", "codex"], "consult": ["claude", "codex"]},
+    "claude": {"review": ["codex", "cursor", "devin", "grok"], "consult": ["codex", "grok", "cursor", "devin"]},
+    "cursor": {"review": ["claude", "codex", "devin"], "consult": ["claude", "codex", "devin"]},
+    "codex": {"review": ["claude", "cursor", "devin"], "consult": ["claude", "cursor", "devin"]},
+    "grok": {"review": ["claude", "codex", "devin"], "consult": ["claude", "codex", "devin"]},
 }
 # Model per peer and use. A value may also be a dict keyed by author ("default" for
 # the rest), to keep a reviewer off the author's own model family. Cursor defaults to
@@ -136,8 +142,10 @@ DEFAULT_MODELS = {
     "grok": {"review": "grok-4.7", "consult": "grok-4.7"},
     "codex": {"review": None, "consult": None},
     "claude": {"review": None, "consult": None},
+    # Devin's own model, so a Claude author is never checked by a Claude model through Devin.
+    "devin": {"review": "swe-2-flash-medium", "consult": "swe-2-flash-medium"},
 }
-PEER_NAMES = {"claude": "Claude", "codex": "Codex", "cursor": "Cursor", "grok": "Grok"}
+PEER_NAMES = {"claude": "Claude", "codex": "Codex", "cursor": "Cursor", "grok": "Grok", "devin": "Devin"}
 
 
 def chain(author, use):
@@ -495,6 +503,43 @@ def ask_grok(prompt, scratch, model):
     return result_from_process(reply, "text")
 
 
+def _version_key(path):
+    return [int(part) if part.isdigit() else -1 for part in re.split(r"[.-]", path.name)]
+
+
+def devin_path():
+    """Newest Devin CLI that Screddy's IDE installed, else one on PATH or in ~/.local/bin."""
+    tools = ROOT / DEVIN_TOOLS
+    try:
+        versions = sorted((d for d in tools.iterdir() if d.is_dir()), key=_version_key, reverse=True)
+    except OSError:
+        versions = []
+    for version in versions:
+        for binary in sorted(version.glob("*/bin/devin")):
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return str(binary)
+    found = shutil.which("devin")
+    if found:
+        return found
+    fallback = ROOT / DEVIN_FALLBACK
+    return str(fallback) if fallback.is_file() and os.access(fallback, os.X_OK) else None
+
+
+def ask_devin(prompt, scratch, model):
+    executable = devin_path()
+    if not executable:
+        return None
+    # "auto" approves only read-only tools; --sandbox keeps any command inside the scratch folder.
+    command = [executable, "-p", "--prompt-file", "/dev/stdin", "--permission-mode", "auto",
+               "--sandbox", "--process-model", "in-process", "--respect-workspace-trust", "false"]
+    if model:
+        command += ["--model", model]
+    reply = run(command, cwd=scratch, text=prompt, timeout=150)
+    if reply is None or reply.returncode != 0:
+        return None
+    return result_from_text(reply.stdout)
+
+
 def ask_cursor(prompt, scratch, model):
     env = dict(os.environ, CURSOR_CONFIG_DIR=scratch, CURSOR_DATA_DIR=scratch)
     env.pop("CURSOR_API_KEY", None)
@@ -523,6 +568,8 @@ def ask_peer(peer, instructions, content, use, author):
             return ask_grok(prompt, scratch, model)
         if peer == "cursor":
             return ask_cursor(prompt, scratch, model)
+        if peer == "devin":
+            return ask_devin(prompt, scratch, model)
     return None
 
 
