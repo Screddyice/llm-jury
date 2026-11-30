@@ -210,6 +210,9 @@ def after_edit(host):
     if os.environ.get(peer.review_hook.NESTED_ENV) or os.environ.get("LLMJURY_CROSS_REVIEW") == "off":
         return
     event = json.load(sys.stdin)
+    # The native Cursor hook already reviews this edit.
+    if host == "claude" and event.get("cursor_version"):
+        return
     cwd = event.get("cwd")
     if not cwd:
         roots = event.get("workspace_roots") or []

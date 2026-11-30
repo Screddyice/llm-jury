@@ -426,6 +426,8 @@ use → peer list) and `models` (peer → use → model, or a per-author dict wi
   Go, Rust, Swift, Kotlin, Java, Ruby, SQL, CSS/HTML, YAML, Terraform and similar). It
   skips files under dot-folders, credential-looking paths, and edits containing secrets.
   Session markers live in `~/.llmjury/peer-consult/`.
+- Cursor also runs Claude Code's hooks, so `after-edit-claude` skips any event that carries
+  `cursor_version`. Cursor's own `after-edit-cursor` hook reviews that edit once.
 - Every peer answer is advisory. A missing CLI, a timeout or an error lets the turn
   continue. `LLMJURY_CROSS_REVIEW=off` pauses all of it.
 - Consultations and first-edit reviews ask the peer a second time when its first reply
