@@ -1179,3 +1179,23 @@ def test_t3_instructions_are_not_part_of_the_request():
             "Merge PR 4.\n</user_query>")
     assert peer.prompt_text(text) == "Merge PR 4."
     assert peer.prompt_text("<t3_code_instructions>x</t3_code_instructions>\nShip it") == "Ship it"
+
+
+def test_a_grok_stop_reads_chat_history_whatever_file_it_names(repo, tmp_path, monkeypatch, capsys):
+    calls = fake_peers(monkeypatch, {"claude": REJECT})
+    for name, pointed in (("s-1", True), ("s-2", False)):  # events.jsonl named, or no path at all
+        session = tmp_path / "home" / ".grok" / "sessions" / "%2Fwork" / name
+        session.mkdir(parents=True)
+        (session / "events.jsonl").write_text(json.dumps({"type": "turn_started"}) + "\n")
+        (session / "chat_history.jsonl").write_text("\n".join(json.dumps(line) for line in [
+            {"type": "user", "prompt_index": 0, "content": [{"type": "text", "text":
+                "<user_query>\nWhat does avg return?\n</user_query>"}]},
+            {"type": "assistant", "content": LONG_ANSWER},
+        ]))
+        event = {"hookEventName": "stop", "reason": "end_turn", "sessionId": name, "cwd": str(tmp_path)}
+        if pointed:
+            event["transcript_path"] = str(session / "events.jsonl")
+        calls.clear()
+        out = run_stop(monkeypatch, capsys, "grok", event)
+        assert out["decision"] == "block" and [c[0] for c in calls] == ["claude"]
+    assert peer.grok_transcript(None, "../escape") is None

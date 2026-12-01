@@ -629,6 +629,25 @@ def chat_content(host, context):
             f"{PEER_NAMES[host].upper()}'S ANSWER\n{context['answer'][-8000:]}")
 
 
+GROK_SESSIONS = Path(".grok/sessions")  # under the home folder
+
+
+def grok_transcript(given, session):
+    """Grok's conversation file for a session: chat_history.jsonl.
+
+    The session folder also holds events.jsonl, which records only runtime events (tool
+    timings, MCP status) and no messages, so a path to it gives no request to review."""
+    candidates = []
+    if isinstance(given, str) and given:
+        candidates.append(Path(given).with_name("chat_history.jsonl"))
+    if isinstance(session, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
+        candidates += sorted((Path.home() / GROK_SESSIONS).glob(f"*/{session}/chat_history.jsonl"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return given
+
+
 def review_chat(host, transcript, answer):
     """Ask the author's peers to check the last answer; a block payload when they find problems."""
     minimum = chat_settings()
@@ -637,7 +656,8 @@ def review_chat(host, transcript, answer):
         return None
     context = chat_context(transcript, answer if isinstance(answer, str) else None)
     if not context["prompt"]:
-        record(skip="no request found in the transcript")
+        record(skip="no request found in the transcript",
+               transcript_file=Path(transcript).name if isinstance(transcript, str) else None)
         return None
     if len(context["answer"]) < minimum:
         record(skip="answer too short to review")
@@ -1364,7 +1384,10 @@ def main(host):
         record(skip="folder is outside the allowed owners")
         return
     RUN.update(cwd=cwd)
-    transcript, answer = event.get("transcript_path"), event.pop("last_assistant_message", None)
+    transcript = event.get("transcript_path") or event.get("transcriptPath")
+    answer = event.pop("last_assistant_message", None) or event.pop("lastAssistantMessage", None)
+    if host == "grok":
+        transcript = grok_transcript(transcript, event.get("session_id"))
     now, limit = time.time(), review_rounds()
     request = chat_context(transcript)["prompt"] if transcript else None
     asked = hashlib.sha256(request.encode()).hexdigest()[:16] if request else None
