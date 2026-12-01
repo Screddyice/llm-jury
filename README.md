@@ -342,7 +342,8 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   "hosts": ["your-deploy-server"],
   "claudeConfigDir": "~/path/to/claude/profile",
   "cursorSecondary": {"instance": "t3-instance-id", "project": "~/path/to/project"},
-  "chatReview": {"minAnswerChars": 200}
+  "chatReview": {"minAnswerChars": 200},
+  "reviewRounds": 3
 }
 ```
 
@@ -353,6 +354,8 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   else's.
 - `chatReview` is optional. `false` turns off end-of-turn review of chats; `minAnswerChars`
   sets the shortest answer worth reviewing (200 when unset).
+- `reviewRounds` is optional: how many fix passes a review may ask for in one turn (1 to 10,
+  3 when unset).
 - `claudeConfigDir` is optional. It picks the Claude profile the reviewer runs under;
   without it the reviewer uses the caller's own profile.
 - `cursorSecondary` is optional: an alternate Cursor login used through T3 when the
@@ -472,6 +475,29 @@ use → peer list) and `models` (peer → use → model, or a per-author dict wi
   that failed validation; a single retry clears most of these.
 - Cursor's command-line agent (`cursor-agent -p`) runs `postToolUse` hooks but not
   `stop` hooks, so the end-of-turn Claude review needs Cursor's editor agent.
+
+#### Review rounds: from findings to a finished result
+
+A review that finds problems blocks the stop, and the agent gets the findings as its next
+prompt. The prompt tells it to work through them without stopping to ask the person: fix
+what is right, recheck with tools, finish what the request still needs, and end with a
+complete final answer. It may ask only for a decision outside the request, such as spending,
+deleting data, deploying, merging or a product choice, and only after doing everything else.
+
+When that fix pass stops, the reviewer checks it again, up to `reviewRounds` fix passes per
+turn (3 when unset). Each later round shows the reviewer the findings already raised, and
+the hook drops any finding that repeats an earlier one, so the author and the reviewer
+cannot argue in circles. A new request from the person starts the count again. After the
+last round, Claude Code shows `Peer review: stopped after N rounds of fixes this turn.`
+
+The count uses the host's own signal (`stop_hook_active`, Cursor's `loop_count`). For a host
+that sends none, a stop with the same request as the last blocked round counts as the same
+turn. The installer sets Cursor's `loop_limit` to 3 to match. A review stops asking further
+peers after 240 seconds, so a slow chain does not hold the turn.
+
+Before this, the hook reviewed once per turn and never checked the fix. In the November 2026
+audit, 59 of 384 fix passes ended by asking the person a question instead of finishing, and
+the old prompt asked for "a short follow-up", which drew text-only concessions.
 
 #### Checking whether the reviews help
 

@@ -885,3 +885,126 @@ def test_devin_reviews_without_the_persons_hooks(repo, tmp_path, monkeypatch):
     assert peer.ask_devin("PROMPT", str(tmp_path / "scratch"), None) == APPROVE
     assert seen == {"settings": {"permissions": {"allow": ["Read"]}}, "inside_workspace": False}
     assert "hooks" in json.loads(settings.read_text())  # the person's own file is untouched
+
+
+SECOND = {"verdict": "changes_requested", "summary": "more",
+          "findings": ["b.py: the retry loop never sleeps between attempts and hammers the server"]}
+
+
+def scripted_peer(monkeypatch, answers):
+    """The first peer in the chain answers with the next item of answers; records what it was sent."""
+    sent = []
+
+    def ask(name, instructions, content, use, author):
+        if name != peer.chain(author, "review")[0]:
+            return None
+        sent.append(content)
+        return answers.pop(0) if answers else APPROVE
+
+    monkeypatch.setattr(peer, "ask_peer", ask)
+    return sent
+
+
+def chat_stop(monkeypatch, capsys, tmp_path, continuing, prompt="What does avg return?", **extra):
+    transcript = claude_transcript(tmp_path / "t.jsonl", prompt, LONG_ANSWER)
+    event = {"cwd": str(tmp_path), "session_id": "rounds", "transcript_path": str(transcript),
+             "stop_hook_active": continuing, **extra}
+    return run_stop(monkeypatch, capsys, "claude", event)
+
+
+def test_a_fix_pass_is_reviewed_again_until_the_reviewer_is_satisfied(repo, tmp_path, monkeypatch, capsys):
+    sent = scripted_peer(monkeypatch, [REJECT, SECOND, APPROVE])
+    first = chat_stop(monkeypatch, capsys, tmp_path, False)
+    assert first["decision"] == "block" and "round 1 of at most 3" in first["reason"]
+    second = chat_stop(monkeypatch, capsys, tmp_path, True)  # the fix pass stops: reviewed again
+    assert second["decision"] == "block" and "hammers the server" in second["reason"]
+    assert "EARLIER REVIEW ROUNDS" in sent[1] and "wrong sign" in sent[1]
+    assert chat_stop(monkeypatch, capsys, tmp_path, True) is None  # approved: the turn ends
+    assert [row["round"] for row in logged(tmp_path) if "round" in row] == [1, 2, 3]
+
+
+def test_fix_instructions_ask_for_a_finished_result_not_a_question(repo, tmp_path, monkeypatch, capsys):
+    scripted_peer(monkeypatch, [REJECT])
+    reason = " ".join(chat_stop(monkeypatch, capsys, tmp_path, False)["reason"].split())
+    assert "without stopping to ask the person" in reason and "final answer again in full" in reason
+    assert "short follow-up" not in reason
+    assert "a reviewer checks the result again" in reason
+
+
+def test_a_finding_raised_again_does_not_start_another_round(repo, tmp_path, monkeypatch, capsys):
+    reworded = {"verdict": "changes_requested", "summary": "same",
+                "findings": ["a.py: wrong sign"]}
+    scripted_peer(monkeypatch, [REJECT, reworded])
+    assert chat_stop(monkeypatch, capsys, tmp_path, False)["decision"] == "block"
+    assert chat_stop(monkeypatch, capsys, tmp_path, True) is None  # the author already answered it
+
+
+def test_review_rounds_stop_at_the_limit(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "reviewRounds": 2})
+    texts = ["auth.py: the token check compares strings with == and leaks timing",
+             "cache.py: entries never expire, so memory grows without bound",
+             "report.md: the totals table double counts refunds"]
+    findings = [{"verdict": "changes_requested", "summary": "x", "findings": [text]} for text in texts]
+    scripted_peer(monkeypatch, findings)
+    assert "round 1 of at most 2" in chat_stop(monkeypatch, capsys, tmp_path, False)["reason"]
+    assert "last review round (2 of 2)" in chat_stop(monkeypatch, capsys, tmp_path, True)["reason"]
+    out = chat_stop(monkeypatch, capsys, tmp_path, True)
+    assert out == {"systemMessage": "Peer review: stopped after 2 rounds of fixes this turn. "
+                                    "Check the last findings yourself."}
+    assert logged(tmp_path)[-1]["skip"] == "review round limit reached"
+
+
+def test_a_new_request_starts_a_fresh_count(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "reviewRounds": 1})
+    scripted_peer(monkeypatch, [REJECT, SECOND])
+    assert chat_stop(monkeypatch, capsys, tmp_path, False)["decision"] == "block"
+    assert chat_stop(monkeypatch, capsys, tmp_path, False, prompt="Now fix b.py")["decision"] == "block"
+
+
+def test_a_host_without_a_continuation_flag_is_still_bounded(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "reviewRounds": 1})
+    scripted_peer(monkeypatch, [REJECT, SECOND, SECOND])
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    event = {"cwd": str(tmp_path), "session_id": "noflag", "transcript_path": str(transcript)}
+    assert run_stop(monkeypatch, capsys, "codex", dict(event))["decision"] == "block"
+    # Same request, no flag: the fix pass of the same turn, so the one-round limit holds.
+    assert run_stop(monkeypatch, capsys, "codex", dict(event)) is None
+    assert logged(tmp_path)[-1]["skip"] == "review round limit reached"
+
+
+def test_a_code_fix_pass_is_reviewed_again(repo, tmp_path, monkeypatch, capsys):
+    sent = scripted_peer(monkeypatch, [REJECT, APPROVE])
+    event = {"cwd": str(repo), "session_id": "code-rounds"}
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    first = run_stop(monkeypatch, capsys, "claude", {**event, "stop_hook_active": False})
+    assert first["decision"] == "block" and "rerun the checks" in first["reason"]
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 1 }\n")
+    assert run_stop(monkeypatch, capsys, "claude", {**event, "stop_hook_active": True}) is None
+    assert len(sent) == 2 and "return 1" in sent[1] and "EARLIER REVIEW ROUNDS" in sent[1]
+
+
+def test_cursor_reviews_its_follow_ups_up_to_the_limit(repo, tmp_path, monkeypatch, capsys):
+    calls = fake_peers(monkeypatch, {"claude": REJECT})
+    transcript = tmp_path / "cursor.jsonl"
+    transcript.write_text(json.dumps({"role": "user", "message": {"content": [{"type": "text", "text":
+        "<user_query>\nWhat does avg return?\n</user_query>"}]}}) + "\n" + json.dumps(
+        {"role": "assistant", "message": {"content": [{"type": "text", "text": LONG_ANSWER}]}}))
+    event = {"status": "completed", "workspace_roots": [], "conversation_id": "cur-r",
+             "transcript_path": str(transcript)}
+    assert run_stop(monkeypatch, capsys, "cursor", {**event, "loop_count": 1}) is not None or calls
+    assert run_stop(monkeypatch, capsys, "cursor", {**event, "loop_count": 4}) is None
+
+
+def test_a_slow_chain_stops_at_the_time_budget(repo, tmp_path, monkeypatch, capsys):
+    clock = [1000.0]
+    monkeypatch.setattr(peer.time, "time", lambda: clock[0])
+
+    def slow(name, instructions, content, use, author):
+        clock[0] += 300  # longer than the whole budget
+        return None
+
+    monkeypatch.setattr(peer, "ask_peer", slow)
+    peer.RUN.update(budget=peer.REVIEW_BUDGET_SECS)
+    assert peer.ask_chain("claude", "review", "x", "y") == (None, None)
+    tried = peer.LAST["tried"]
+    assert tried[0]["peer"] == "codex" and all(t["reason"] == "review time budget spent" for t in tried[1:])

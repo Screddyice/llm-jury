@@ -7,6 +7,7 @@ Every review, consultation and skipped turn is appended to ~/.llmjury/review-hoo
 """
 
 import calendar
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,12 +71,37 @@ approval must have an empty findings array.
 
 CONVERSATION
 """
+# What the author is told when a review blocks its stop. Both versions push the author to finish
+# the work: in the audit, one fix pass in seven ended by asking the person a question instead.
+FINISH_RULES = """Do this now, without stopping to ask the person: a fix that stays inside what they asked
+for needs no permission. Ask only for a decision outside their request, such as spending money,
+deleting data, deploying, merging or a product choice, and then do everything else first.
+{round_line}"""
+DIFF_FIX_REASON = """{reviewer} reviewed the change you just made and requested fixes:
+
+{findings}
+
+Fix each finding that is right and rerun the checks that cover it. If a finding is wrong, say why
+in one line and leave that code alone. Then finish whatever the original request still needs and
+end with your final answer: what the change does now and what you ran to verify it.
+""" + FINISH_RULES
 CHAT_FIX_REASON = """{reviewer} reviewed your last answer and found problems:
 
 {findings}
 
-Correct each finding that is right in a short follow-up. If a finding is wrong, say why in one
-line instead.
+Check each finding against the facts, with tools wherever a claim can be checked: read the file,
+rerun the command, query the system. Fix what is wrong, including any part of the request the
+answer left undone. If a finding is wrong, say why in one line. Then give your final answer again
+in full and corrected, so the person can read it on its own without the earlier one.
+""" + FINISH_RULES
+REVIEW_ROUNDS = 3          # fix passes the review may ask for in one turn
+REVIEW_BUDGET_SECS = 240   # time one review may spend going down the chain
+EARLIER_NOTE = """
+
+EARLIER REVIEW ROUNDS THIS TURN
+These findings were raised before, and the author has since answered them in its work or its
+answer. Raise one again only if what you see now shows it is still wrong and the author's reply
+does not answer it. Look mainly for new problems.
 """
 CHAT_MIN_ANSWER = 200
 CHAT_HISTORY_CHARS = 20000   # earlier turns, newest kept
@@ -495,6 +521,73 @@ def chat_settings():
     return minimum if isinstance(minimum, int) and minimum >= 0 else CHAT_MIN_ANSWER
 
 
+def review_rounds():
+    value = load_config().get("reviewRounds")
+    return value if isinstance(value, int) and 1 <= value <= 10 else REVIEW_ROUNDS
+
+
+ROUND = {}  # this turn's review rounds: {"round", "findings", "prompt", "blocks", "last"}
+WORD = re.compile(r"[a-z0-9_./-]{4,}")
+
+
+def _words(text):
+    return set(WORD.findall(text.lower()))
+
+
+def repeats(finding, earlier):
+    """Whether a finding says what an earlier round already said (most of its words match)."""
+    words = _words(finding)
+    for old in earlier:
+        other = _words(old)
+        if words and other and len(words & other) / len(words | other) >= 0.7:
+            return True
+    return False
+
+
+def new_findings(findings):
+    """Findings not raised in an earlier round of this turn, so author and reviewer cannot loop."""
+    earlier = ROUND.get("findings") or []
+    return [item for item in findings if not repeats(item, earlier)]
+
+
+def with_earlier(content):
+    earlier = ROUND.get("findings") or []
+    if not earlier:
+        return content
+    return content + EARLIER_NOTE + "\n".join(f"- {item[:600]}" for item in earlier[-12:])
+
+
+def rounds_path(host, session, cwd):
+    key = hashlib.sha256(f"{host}\0{session}\0{cwd}".encode()).hexdigest()[:24]
+    return state_dir() / "rounds" / f"{key}.json"
+
+
+def load_rounds(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_rounds(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def fix_reason(template, reviewer, findings, done, limit):
+    listed = "\n".join(f"- {item[:1600]}" for item in findings[:12])
+    if done < limit:
+        line = (f"This was review round {done} of at most {limit} this turn. When you stop, a reviewer "
+                "checks the result again.")
+    else:
+        line = f"This was the last review round ({done} of {limit}) this turn, so make this pass complete."
+    return template.format(reviewer=reviewer, findings=listed, round_line=line)
+
+
 def chat_content(host, context):
     return (f"EARLIER CONVERSATION\n{context['history'] or '(none)'}\n\n"
             f"USER\n{context['prompt'][:4000]}\n\n"
@@ -525,11 +618,14 @@ def review_chat(host, transcript, answer):
         return None
     RUN.update(items=context["items"], dropped=context["dropped"], history_cut=context["history_cut"])
     os.environ[review_hook.NESTED_ENV] = "1"
-    name, answer_review = ask_chain(host, "review", CHAT_INSTRUCTIONS, content)
-    if answer_review is None or answer_review["verdict"] != "changes_requested" or not answer_review["findings"]:
+    name, answer_review = ask_chain(host, "review", CHAT_INSTRUCTIONS, with_earlier(content))
+    if answer_review is None or answer_review["verdict"] != "changes_requested":
         return None
-    findings = "\n".join(f"- {item[:1600]}" for item in answer_review["findings"][:12])
-    return {"decision": "block", "reason": CHAT_FIX_REASON.format(reviewer=PEER_NAMES[name], findings=findings)}
+    findings = new_findings(answer_review["findings"])
+    if not findings:
+        return None
+    LAST["findings"] = findings
+    return {"decision": "block", "reason": (PEER_NAMES[name], findings, CHAT_FIX_REASON)}
 
 
 def read_baseline(state):
@@ -871,7 +967,12 @@ def ask_peer(peer, instructions, content, use, author):
 def ask_chain(author, use, instructions, content, attempts=1):
     """(peer, answer) from the first peer in the author's chain that answers usably."""
     tried, started = [], time.time()
+    budget = RUN.get("budget")
     for peer in chain(author, use):
+        if budget and time.time() - started > budget:
+            tried.append({"peer": peer, "secs": 0, "result": "unavailable", "reason": "review time budget spent"})
+            emit(f"Review time budget spent; not asking {PEER_NAMES[peer]}")
+            continue
         for _attempt in range(attempts):
             FAILURE.clear()
             began = time.time()
@@ -945,12 +1046,15 @@ class PeerChain:
 
     def review(self, _task, diff, _cwd):
         self.asked = True
-        peer, answer = ask_chain(self.author, self.use, REVIEW_INSTRUCTIONS, diff)
+        peer, answer = ask_chain(self.author, self.use, REVIEW_INSTRUCTIONS, with_earlier(diff))
         if answer is None:
             return ReviewResult("error", "No peer was available.", [], self.name)
         self.name = PEER_NAMES[peer]
-        return ReviewResult(answer["verdict"], answer["summary"],
-                            [item[:1600] for item in answer["findings"]][:12], self.name)
+        findings = new_findings([item[:1600] for item in answer["findings"]][:12])
+        if answer["verdict"] == "changes_requested" and not findings:
+            return ReviewResult("approve", "Only findings an earlier round raised.", [], self.name)
+        LAST["findings"] = findings
+        return ReviewResult(answer["verdict"], answer["summary"], findings, self.name)
 
 
 def main(host):
@@ -963,8 +1067,17 @@ def main(host):
     if host == "claude" and event.get("cursor_version"):
         return
     grok_stop = event.get("hookEventName") == "stop"
+    # A stop that follows a review's fix pass (or another hook's follow-up) continues the turn.
+    # Hosts that send no such flag are recognised by the request being the same as last round's.
     if host == "cursor":
-        if event.get("status") != "completed" or event.get("loop_count", 0) != 0:
+        continuing, flagged = (event.get("loop_count") or 0) > 0, True
+    elif host == "grok":
+        continuing = bool(event.get("stopHookActive") or event.get("stop_hook_active"))
+        flagged = "stopHookActive" in event or "stop_hook_active" in event
+    else:
+        continuing, flagged = bool(event.get("stop_hook_active")), "stop_hook_active" in event
+    if host == "cursor":
+        if event.get("status") != "completed" or (event.get("loop_count") or 0) > review_rounds():
             return
         roots = event.get("workspace_roots") or []
         if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
@@ -974,14 +1087,14 @@ def main(host):
         event = {"cwd": roots[0] if len(roots) == 1 else None, "session_id": event.get("conversation_id"),
                  "transcript_path": event.get("transcript_path")}
     elif host == "grok":
-        if (not grok_stop or event.get("reason") != "end_turn"
-                or event.get("stopHookActive") or event.get("stop_hook_active")
-                or event.get("phase") == "observe"):
+        if not grok_stop or event.get("reason") != "end_turn" or event.get("phase") == "observe":
             return
         event["session_id"] = event.get("sessionId") or event.get("session_id")
-    elif grok_stop or event.get("stop_hook_active"):
+    elif grok_stop:
         # Grok also loads Claude settings. Use its native hook for Grok turns.
         return
+    event.pop("stop_hook_active", None)  # rounds are counted below; decide() would skip the review
+    event.pop("stopHookActive", None)
 
     cwd = event.get("cwd")
     if cwd is not None and (not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir()):
@@ -994,6 +1107,29 @@ def main(host):
         return
     RUN.update(cwd=cwd)
     transcript, answer = event.get("transcript_path"), event.pop("last_assistant_message", None)
+    now, limit = time.time(), review_rounds()
+    request = chat_context(transcript)["prompt"] if transcript else None
+    asked = hashlib.sha256(request.encode()).hexdigest()[:16] if request else None
+    rounds_file = rounds_path(host, event.get("session_id"), cwd)
+    ROUND.clear()
+    ROUND.update(load_rounds(rounds_file))
+    if not flagged and ROUND.get("round") and asked and ROUND.get("prompt") == asked \
+            and now - ROUND.get("last", 0) < 1800:
+        continuing = True
+    if not continuing:
+        ROUND.clear()
+    ROUND.update(prompt=asked)
+    ROUND.setdefault("round", 0)
+    ROUND.setdefault("findings", [])
+    recent = [stamp for stamp in ROUND.get("blocks", []) if now - stamp < 900]
+    if ROUND["round"] >= limit or len(recent) >= limit + 2:
+        record(skip="review round limit reached", round=ROUND["round"])
+        save_rounds(rounds_file, dict(ROUND))
+        if host == "claude":
+            print(json.dumps({"systemMessage": f"Peer review: stopped after {ROUND['round']} rounds of fixes "
+                              "this turn. Check the last findings yourself."}))
+        return
+    RUN.update(round=ROUND["round"] + 1, budget=REVIEW_BUDGET_SECS)
     payload, reviewed = None, False
     if cwd and event.get("session_id") and repo_allowed(cwd):
         event["session_id"] = f"{host}-peer:{event['session_id']}"
@@ -1001,20 +1137,30 @@ def main(host):
         baseline = read_baseline(state)
         RUN.update(mode="diff")
         reviewer = PeerChain(host)
-        payload = review_hook.decide(
+        blocked = review_hook.decide(
             event, PEER_NAMES[host], reviewer,
             diff=lambda folder, before, after: safe_diff(folder, before, after, baseline, transcript))
         write_baseline(state, cwd)
         reviewed = reviewer.asked
+        if blocked:
+            payload = {"decision": "block", "reason": (reviewer.name, LAST["findings"], DIFF_FIX_REASON)}
     if not reviewed:
         # No code of the author's changed this turn (or no repo at all): review the answer itself.
         RUN.update(mode="chat")
         payload = review_chat(host, transcript, answer)
     if payload:
+        name, findings, template = payload["reason"]
+        ROUND["round"] += 1
+        ROUND["findings"] = (ROUND["findings"] + findings)[-40:]
+        ROUND["blocks"] = recent + [now]
+        ROUND["last"] = now
+        save_rounds(rounds_file, dict(ROUND))
+        payload["reason"] = fix_reason(template, name, findings, ROUND["round"], limit)
         if host == "cursor":
             payload = {"followup_message": payload["reason"]}
         print(json.dumps(payload))
         return
+    save_rounds(rounds_file, dict(ROUND))
     message = notice(host)
     if message:
         print(json.dumps({"systemMessage": message}))
