@@ -268,6 +268,8 @@ def test_devin_runs_read_only_from_screddys_ide_newest_install(repo, tmp_path, m
     seen = {}
 
     def fake_run(command, *, cwd, env=None, text=None, timeout=70):
+        if "-p" not in command:  # the session clean-up that follows a review
+            return subprocess.CompletedProcess(command, 0, "[]", "")
         seen.update(command=[str(c) for c in command], cwd=cwd, text=text, timeout=timeout)
         return subprocess.CompletedProcess(command, 0, json.dumps(REJECT) + "\n", "")
 
@@ -709,7 +711,7 @@ def test_report_sums_up_the_log(repo, tmp_path, monkeypatch, capsys):
     assert "Not sent: answer too short to review 1." in text
     assert "Answers: 2 sent, 2 came back with findings (100%), 0 approved, 0 got no reviewer" in text
     assert "Answered by: Cursor 2." in text
-    assert "Codex could not answer 2 times: usage limit, resets Jan 5th 2." in text
+    assert "Codex could not answer 2 times: usage limit, resets Jan 5th 1, still out from an earlier try 1." in text
     assert peer.report(7, now=time.time() + 30 * 86400).startswith("Peer review, last 7 days: 0 turns ended")
 
 
@@ -877,6 +879,8 @@ def test_devin_reviews_without_the_persons_hooks(repo, tmp_path, monkeypatch):
     seen = {}
 
     def fake_run(command, *, cwd, env=None, text=None, timeout=70):
+        if "--config" not in command:
+            return subprocess.CompletedProcess(command, 0, "[]", "")
         used = Path(str(command[command.index("--config") + 1]))
         seen.update(settings=json.loads(used.read_text()), inside_workspace=str(used).startswith(str(cwd)))
         return subprocess.CompletedProcess(command, 0, json.dumps(APPROVE), "")
@@ -1046,3 +1050,82 @@ def teammate_commit(repo, tmp_path, name, text, message):
     git(other, "add", ".")
     git(other, *COMMIT, message)
     git(repo, "fetch", "-q", str(other), "HEAD")
+
+
+def test_devin_review_sessions_are_deleted_after_reading(repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    install_devin(home, "1.0.0")
+    monkeypatch.setattr(peer, "ROOT", home)
+    monkeypatch.setattr(peer.shutil, "which", lambda _name: None)
+    scratch = str(tmp_path / "scratch")
+    commands = []
+
+    def fake_run(command, *, cwd, env=None, text=None, timeout=70):
+        command = [str(part) for part in command]
+        commands.append(command[1:3])
+        if command[1] == "list":
+            return subprocess.CompletedProcess(command, 0, json.dumps([
+                {"id": "review-one", "working_directory": scratch},
+                {"id": "persons-work", "working_directory": "/somewhere/else"}]), "")
+        return subprocess.CompletedProcess(command, 0, json.dumps(APPROVE), "")
+
+    monkeypatch.setattr(peer, "run", fake_run)
+    assert peer.ask_devin("PROMPT", scratch, None) == APPROVE
+    assert ["rm", "--force"] in commands and ["list", "--format"] in commands
+    removed = [c for c in commands if c[0] == "rm"]
+    assert len(removed) == 1  # only the review's own session, never the person's
+
+
+def test_jev_routes_the_turn_or_lets_it_end(repo, tmp_path, monkeypatch, capsys):
+    calls = fake_peers(monkeypatch, {"codex": REJECT, "cursor": APPROVE, "devin": APPROVE})
+    sure = lambda choice, others: {"choice": choice, "confidence": 0.95,
+                                   "probabilities": {choice: 0.97, **{o: 0.01 for o in others}}}
+    answers = {}
+    monkeypatch.setattr(peer, "jev_decide", lambda text, questions, timeout=20: {
+        "answers": {key: answers[key] for key in questions if key in answers}, "usage": {"cost": 0.00002}})
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    event = {"cwd": str(tmp_path), "session_id": "route", "transcript_path": str(transcript)}
+
+    answers.update(review_needed=sure("skip", ["review"]))
+    assert run_stop(monkeypatch, capsys, "claude", dict(event)) is None and calls == []
+    assert logged(tmp_path)[-1]["skip"] == "JEV judged no review needed"
+
+    answers.update(review_needed=sure("review", ["skip"]), reviewer=sure("cursor", ["codex", "devin"]))
+    assert run_stop(monkeypatch, capsys, "claude", dict(event)) is None  # Cursor approved
+    assert [c[0] for c in calls] == ["cursor"]
+    assert logged(tmp_path)[-1]["route"]["first"] == "cursor"
+
+    unsure = {"choice": "skip", "confidence": 0.6, "probabilities": {"skip": 0.55, "review": 0.45}}
+    answers.update(review_needed=unsure, reviewer=unsure)
+    calls.clear()
+    out = run_stop(monkeypatch, capsys, "claude", dict(event))
+    assert out["decision"] == "block" and [c[0] for c in calls] == ["codex"]  # unsure: default chain
+
+
+def test_routing_falls_back_when_jev_is_missing_or_off(repo, tmp_path, monkeypatch, capsys):
+    calls = fake_peers(monkeypatch, {"codex": APPROVE})
+    monkeypatch.setattr(peer, "jev_decide", lambda *a, **k: None)
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    run_stop(monkeypatch, capsys, "claude", {"cwd": str(tmp_path), "session_id": "nojev",
+                                             "transcript_path": str(transcript)})
+    assert [c[0] for c in calls] == ["codex"] and logged(tmp_path)[-1]["route"]["error"] == "no JEV answer"
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "jevRouting": False})
+    assert peer.route("claude", ["codex", "cursor"], "text", True) == (False, ["codex", "cursor"])
+
+
+def test_a_peer_that_is_out_is_left_alone_for_a_while(repo, tmp_path, monkeypatch):
+    calls = []
+
+    def ask(name, instructions, content, use, author):
+        calls.append(name)
+        if name == "codex":
+            peer.failed("usage limit, resets Jan 5th")
+            return None
+        return APPROVE
+
+    monkeypatch.setattr(peer, "ask_peer", ask)
+    peer.ask_chain("claude", "consult", "x", "y")
+    peer.ask_chain("claude", "consult", "x", "y")
+    assert calls == ["codex", "grok"] + ["grok"]  # the second ask does not wait on Codex again
+    assert peer.LAST["tried"][0] == {"peer": "codex", "secs": 0, "result": "unavailable",
+                                     "reason": "still out from an earlier try"}

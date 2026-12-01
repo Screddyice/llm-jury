@@ -343,7 +343,8 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   "claudeConfigDir": "~/path/to/claude/profile",
   "cursorSecondary": {"instance": "t3-instance-id", "project": "~/path/to/project"},
   "chatReview": {"minAnswerChars": 200},
-  "reviewRounds": 3
+  "reviewRounds": 3,
+  "jevRouting": true
 }
 ```
 
@@ -356,6 +357,8 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   sets the shortest answer worth reviewing (200 when unset).
 - `reviewRounds` is optional: how many fix passes a review may ask for in one turn (1 to 10,
   3 when unset).
+- `jevRouting` is optional: `false` stops JEV from choosing which turns get reviewed and by
+  whom.
 - `claudeConfigDir` is optional. It picks the Claude profile the reviewer runs under;
   without it the reviewer uses the caller's own profile.
 - `cursorSecondary` is optional: an alternate Cursor login used through T3 when the
@@ -501,6 +504,27 @@ peers after 240 seconds, so a slow chain does not hold the turn.
 Before this, the hook reviewed once per turn and never checked the fix. In the November 2026
 audit, 59 of 384 fix passes ended by asking the person a question instead of finishing, and
 the old prompt asked for "a short follow-up", which drew text-only concessions.
+
+#### Which turns get reviewed, and by whom (JEV routing)
+
+Before a review, the hook asks JEV (`~/.local/bin/jev-mcp`) two questions about the turn:
+does it need a review at all, and which available reviewer suits it best. The hook sends JEV
+a short summary: the request and answer, or the changed files and the start of the patch.
+A turn is skipped only when JEV is confident (confidence of at least 0.80 and a lead of at
+least 0.20) that nothing in it can be wrong in a way that matters, such as small talk, a
+question back to the person, or a change only to comments. JEV's pick goes first in the
+chain and the rest stay as the fallback. When JEV is missing, slow or unsure, the hook
+reviews in the default order. A fix pass is never skipped and goes back to the reviewer
+that asked for it. In testing, a decision took about 1 second and cost about $0.00003.
+Set `"jevRouting": false` to turn routing off.
+
+A reviewer that answers with a lasting failure is left alone for a while instead of being
+asked every turn: an hour after a usage limit, six hours after a missing login.
+
+Reviews show up only in the thread being reviewed. Claude, Codex and Cursor reviewers run
+without saving a session. Devin's CLI saves every run, so the hook deletes each Devin review
+session as soon as it has read the reply. Those sessions had been showing up beside real
+work as separate threads.
 
 #### Checking whether the reviews help
 

@@ -94,6 +94,28 @@ rerun the command, query the system. Fix what is wrong, including any part of th
 answer left undone. If a finding is wrong, say why in one line. Then give your final answer again
 in full and corrected, so the person can read it on its own without the earlier one.
 """ + FINISH_RULES
+JEV_COMMAND = Path(".local/bin/jev-mcp")  # under the home folder
+# What each reviewer is good at, for JEV's live choice of who reviews a turn.
+PEER_STRENGTHS = {
+    "codex": "Code changes: logic errors, edge cases, missing tests and security problems in a patch. "
+             "Authors accepted most of its code findings in past reviews.",
+    "claude": "Whether an answer's claims match the evidence, parts of the request it missed, and "
+              "operational or configuration changes; reviews code well too.",
+    "cursor": "A fast check of a small, self-contained code change or a short answer. On long answers "
+              "with many tool calls, authors rejected about half of its findings for missing context.",
+    "devin": "Large multi-file engineering changes, refactors, and build or dependency work.",
+    "grok": "General answers that depend on current public facts.",
+}
+NEED_CRITERIA = {
+    "review": "The work could be wrong in a way that matters: it changes code or configuration that "
+              "runs, reports the result of a check, command, test or search, gives facts, numbers or "
+              "steps the person will act on, or says a task is done.",
+    "skip": "Nothing in it can be wrong in a way that matters: small talk, a question back to the "
+            "person, repeating output the person can already see, or a change only to comments, "
+            "wording or formatting that nothing runs.",
+    "needs_review": "The text does not show enough to choose.",
+}
+OUT_HOURS = {"usage limit": 1, "not signed in": 6}  # how long a peer that is out is left alone
 REVIEW_ROUNDS = 3          # fix passes the review may ask for in one turn
 REVIEW_BUDGET_SECS = 240   # time one review may spend going down the chain
 EARLIER_NOTE = """
@@ -618,7 +640,10 @@ def review_chat(host, transcript, answer):
         return None
     RUN.update(items=context["items"], dropped=context["dropped"], history_cut=context["history_cut"])
     os.environ[review_hook.NESTED_ENV] = "1"
-    name, answer_review = ask_chain(host, "review", CHAT_INSTRUCTIONS, with_earlier(content))
+    summary = (f"KIND OF WORK: an answer to the person\nREQUEST: {context['prompt'][:2000]}\n"
+               f"TOOL CALLS AND RESULTS THIS TURN: {context['items'] // 2}\n"
+               f"ANSWER:\n{context['answer'][-6000:]}")
+    name, answer_review = ask_chain(host, "review", CHAT_INSTRUCTIONS, with_earlier(content), summary=summary)
     if answer_review is None or answer_review["verdict"] != "changes_requested":
         return None
     findings = new_findings(answer_review["findings"])
@@ -947,6 +972,23 @@ def devin_settings(folder):
         return None
 
 
+def forget_devin_sessions(executable, scratch):
+    """Delete the sessions a review left in Devin's history.
+
+    Devin's CLI saves every print-mode run as a session, and each one showed up beside the
+    person's real work as another thread. The reply has been read, so nothing needs them."""
+    saved = run([executable, "list", "--format", "json"], cwd=scratch, timeout=15)
+    try:
+        sessions = json.loads(saved.stdout) if saved is not None and saved.returncode == 0 else []
+    except ValueError:
+        return
+    here = os.path.realpath(scratch)  # Devin records /private/var/... for macOS's /var/... temp folders
+    for session in sessions if isinstance(sessions, list) else []:
+        if (isinstance(session, dict) and session.get("id")
+                and os.path.realpath(str(session.get("working_directory", ""))) == here):
+            run([executable, "rm", "--force", str(session["id"])], cwd=scratch, timeout=15)
+
+
 def ask_devin(prompt, scratch, model):
     executable = devin_path()
     if not executable:
@@ -960,6 +1002,7 @@ def ask_devin(prompt, scratch, model):
     with tempfile.TemporaryDirectory(prefix="agent-peer-settings-") as folder:
         settings = devin_settings(folder)
         reply = run(command + (["--config", settings] if settings else []), cwd=scratch, text=prompt, timeout=150)
+    forget_devin_sessions(executable, scratch)
     if reply is None:
         return None
     if reply.returncode != 0:
@@ -1001,11 +1044,147 @@ def ask_peer(peer, instructions, content, use, author):
     return None
 
 
-def ask_chain(author, use, instructions, content, attempts=1):
+def jev_decide(text, questions, timeout=20):
+    """JEV's answers for questions about text, or None when JEV is missing, slow or unsure of shape."""
+    command = Path.home() / JEV_COMMAND
+    if not command.is_file():
+        return None
+    try:
+        process = subprocess.Popen([str(command)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "peer-review-router", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "jev_decide", "arguments": {"state": {"text": text[:29000]}, "questions": questions}}},
+    ]
+    try:
+        output, _ = process.communicate("".join(json.dumps(m) + "\n" for m in messages), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return None
+    for line in output.splitlines():
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            continue
+        if reply.get("id") != 2 or "result" not in reply or reply["result"].get("isError"):
+            continue
+        result = reply["result"].get("structuredContent")
+        if result is None:
+            try:
+                result = json.loads("".join(part.get("text", "") for part in reply["result"].get("content", [])))
+            except ValueError:
+                return None
+        if isinstance(result, dict) and isinstance(result.get("answers"), dict):
+            return result
+    return None
+
+
+def settled(answer):
+    """JEV's choice, or None when it is not sure: confidence under 0.80 or a top-two gap under 0.20."""
+    try:
+        odds = sorted(answer["probabilities"].values(), reverse=True)
+        if answer["confidence"] < 0.80 or (len(odds) > 1 and odds[0] - odds[1] < 0.20):
+            return None
+        return answer["choice"] if answer["choice"] != "needs_review" else None
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def outages(now=None):
+    """Peers left alone for now because their last failure lasts: {peer: until}."""
+    now = now or time.time()
+    try:
+        data = json.loads((state_dir() / "outages.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {peer: until for peer, until in data.items() if isinstance(until, (int, float)) and until > now}
+
+
+def mark_out(peer, reason):
+    hours = next((value for key, value in OUT_HOURS.items() if reason.startswith(key)), None)
+    if not hours:
+        return
+    data = outages()
+    data[peer] = time.time() + hours * 3600
+    try:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        (state_dir() / "outages.json").write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def routing_on():
+    return load_config().get("jevRouting", True) is not False
+
+
+def route(author, peers, summary, may_skip):
+    """(skip, peers in the order to ask) from one live JEV decision.
+
+    JEV judges whether this turn needs a review at all and which available reviewer suits it.
+    Anything short of a confident answer keeps the default: review, in chain order."""
+    if not routing_on() or not summary or SECRET_MARKER.search(summary):
+        return False, peers
+    questions = {}
+    if may_skip:
+        questions["review_needed"] = {
+            "type": "choice", "criteria": NEED_CRITERIA,
+            "instructions": "Does this AI agent's work need a second AI model to check it before the turn ends?"}
+    if len(peers) > 1:
+        criteria = {peer: PEER_STRENGTHS.get(peer, PEER_NAMES[peer]) for peer in peers}
+        criteria["needs_review"] = "The text does not show enough to choose."
+        questions["reviewer"] = {
+            "type": "choice", "criteria": criteria,
+            "instructions": f"Which reviewer is best placed to find real problems in this work by {PEER_NAMES[author]}?"}
+    if not questions:
+        return False, peers
+    started = time.time()
+    result = jev_decide(summary, questions)
+    decision = {"secs": round(time.time() - started, 1)}
+    if result is None:
+        decision["error"] = "no JEV answer"
+        RUN["route"] = decision
+        return False, peers
+    answers = result["answers"]
+    decision["cost"] = (result.get("usage") or {}).get("cost")
+    skip = may_skip and settled(answers.get("review_needed", {})) == "skip"
+    first = settled(answers.get("reviewer", {})) if "reviewer" in answers else None
+    decision.update(skip=skip, first=first if first in peers else None)
+    RUN["route"] = decision
+    if first in peers:
+        peers = [first] + [peer for peer in peers if peer != first]
+    return skip, peers
+
+
+def ask_chain(author, use, instructions, content, attempts=1, summary=None):
     """(peer, answer) from the first peer in the author's chain that answers usably."""
     tried, started = [], time.time()
+    RUN.pop("route", None)  # the consult server runs many asks in one process
     budget = RUN.get("budget")
-    for peer in chain(author, use):
+    peers = chain(author, use)
+    out = outages(started)
+    if len(out) < len(peers):  # when every peer is marked out, try them all anyway
+        tried += [{"peer": peer, "secs": 0, "result": "unavailable", "reason": "still out from an earlier try"}
+                  for peer in peers if peer in out]
+        peers = [peer for peer in peers if peer not in out]
+    stop_review = RUN.get("mode") in ("diff", "chat")
+    if use == "review":
+        again = ROUND.get("peer") if stop_review and ROUND.get("round") else None
+        if again in peers:  # a fix pass goes back to the reviewer that asked for it
+            peers = [again] + [peer for peer in peers if peer != again]
+        else:
+            skip, peers = route(author, peers, summary or content[:12000],
+                                may_skip=stop_review and not ROUND.get("round"))
+            if skip:
+                record(skip="JEV judged no review needed")
+                LAST.update(tried=[], peer=None)
+                return None, None
+    for peer in peers:
         if budget and time.time() - started > budget:
             tried.append({"peer": peer, "secs": 0, "result": "unavailable", "reason": "review time budget spent"})
             emit(f"Review time budget spent; not asking {PEER_NAMES[peer]}")
@@ -1022,6 +1201,7 @@ def ask_chain(author, use, instructions, content, attempts=1):
                 finish(author, use, content, tried, started, peer, answer)
                 return peer, answer
             entry.update(result="unavailable", reason=FAILURE.get("reason", "no usable reply"))
+            mark_out(peer, entry["reason"])
         emit(f"{PEER_NAMES[peer]} unavailable; trying the next peer")
     finish(author, use, content, tried, started, None, None)
     return None, None
@@ -1081,9 +1261,12 @@ class PeerChain:
     def __init__(self, author, use="review"):
         self.author, self.use, self.name, self.asked = author, use, "Peer", False
 
-    def review(self, _task, diff, _cwd):
+    def review(self, task, diff, _cwd):
         self.asked = True
-        peer, answer = ask_chain(self.author, self.use, REVIEW_INSTRUCTIONS, with_earlier(diff))
+        files = re.findall(r"(?m)^diff --git a/\S+ b/(\S+)", diff)
+        summary = (f"KIND OF WORK: a code change\nFILES CHANGED ({len(files)}): {', '.join(files[:40])}\n"
+                   f"{task.strip()[:2000]}\nPATCH (start):\n{diff[:8000]}")
+        peer, answer = ask_chain(self.author, self.use, REVIEW_INSTRUCTIONS, with_earlier(diff), summary=summary)
         if answer is None:
             return ReviewResult("error", "No peer was available.", [], self.name)
         self.name = PEER_NAMES[peer]
@@ -1188,6 +1371,7 @@ def main(host):
     if payload:
         name, findings, template = payload["reason"]
         ROUND["round"] += 1
+        ROUND["peer"] = LAST.get("peer")
         ROUND["findings"] = (ROUND["findings"] + findings)[-40:]
         ROUND["blocks"] = recent + [now]
         ROUND["last"] = now
@@ -1259,6 +1443,12 @@ def report(days=7, now=None):
     for name in sorted({peer for peer, _reason in out}):
         reasons = [reason for peer, reason in out if peer == name]
         lines.append(f"  {PEER_NAMES.get(name, name)} could not answer {len(reasons)} times: {_count(reasons)}.")
+    routed = [row["route"] for row in rows if isinstance(row.get("route"), dict) and "error" not in row["route"]]
+    if routed:
+        skipped = sum(1 for row in rows if row.get("skip") == "JEV judged no review needed")
+        cost = sum(item.get("cost") or 0 for item in routed)
+        lines.append(f"  JEV routing: {len(routed)} decisions (${cost:.4f}), {skipped} turns judged not to need "
+                     f"a review, first reviewer picked: {_count(PEER_NAMES.get(i['first'], i['first']) for i in routed if i.get('first')) or 'none'}.")
     cut = sum(1 for row in rows if row.get("dropped"))
     if cut:
         lines.append(f"  Answers whose turn was too long to show in full: {cut}.")
