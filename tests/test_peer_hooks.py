@@ -1,9 +1,12 @@
 """The Claude Code <-> Cursor peer hooks in deploy/peer-hooks."""
 
+import calendar
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -19,6 +22,21 @@ def git(cwd, *args):
 
 
 OWNER_CONFIG = {"owners": ["example-org", "example-user"]}
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path, monkeypatch):
+    """Keep the outcome log, session snapshots and notice marks out of the real home."""
+    monkeypatch.setenv("LLMJURY_REVIEW_LOG", str(tmp_path / "outcomes.jsonl"))
+    monkeypatch.setattr(peer.review_hook, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(peer, "state_dir", lambda: tmp_path / "state")
+    for shared in (peer.RUN, peer.LAST, peer.FAILURE):
+        shared.clear()
+
+
+def logged(tmp_path):
+    path = tmp_path / "outcomes.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
 def write_config(home, data):
@@ -366,7 +384,10 @@ def test_chat_review_sends_the_request_and_the_answer(repo, tmp_path, monkeypatc
     assert run_stop(monkeypatch, capsys, "claude", {
         "cwd": str(tmp_path), "session_id": "chat-2", "transcript_path": str(transcript),
         "last_assistant_message": LONG_ANSWER}) is None
-    assert "What does avg return?" in sent[0] and LONG_ANSWER.strip() in sent[0] and "old answer" not in sent[0]
+    # The answer under review is the one the hook was handed. What the transcript ends on is
+    # then something the agent said earlier in the turn.
+    assert "What does avg return?" in sent[0] and sent[0].rstrip().endswith(LONG_ANSWER.strip())
+    assert sent[0].count("old answer") == 1 and peer.NOTE + "old answer" in sent[0]
 
 
 def test_chat_review_skips_client_and_rs21_checkouts(repo, tmp_path, monkeypatch, capsys):
@@ -530,3 +551,337 @@ def test_request_after_a_leading_reminder_is_kept(tmp_path):
     prompt = peer.last_turn(str(transcript))[0]
     assert "Merge PR 4." in prompt and "project rules" not in prompt
     assert peer.prompt_text("<system-reminder>only a reminder</system-reminder>") is None
+
+
+def turn(*steps):
+    """Transcript lines for one Claude Code turn: ("user"|"say"|"call"|"result", text) in order."""
+    shapes = {
+        "user": lambda text: {"type": "user", "message": {"role": "user", "content": text}},
+        "say": lambda text: {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": text}]}},
+        "call": lambda text: {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": text}}]}},
+        "result": lambda text: {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": text}]}},
+    }
+    return "\n".join(json.dumps(shapes[kind](text)) for kind, text in steps) + "\n"
+
+
+def test_chat_review_shows_what_the_agent_said_before_its_answer(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(turn(
+        ("user", "Write six lines."), ("say", "Lines one to five are done."),
+        ("call", "sleep 4"), ("result", "ok"), ("say", LONG_ANSWER)))
+    # Claude Code hands the hook the final message; the transcript already holds it too.
+    context = peer.chat_context(str(transcript), LONG_ANSWER)
+    assert context["answer"] == LONG_ANSWER.strip()
+    assert peer.NOTE + "Lines one to five are done." in context["evidence"]
+    assert LONG_ANSWER.strip() not in context["evidence"]
+    order = [context["evidence"].index(part) for part in ("Lines one to five", "sleep 4", "RESULT: ok")]
+    assert order == sorted(order) and context["items"] == 3 and context["dropped"] == 0
+
+
+def test_clip_keeps_the_start_and_the_end():
+    clipped = peer._clip("START " + "x" * 5000 + " exit code 1", 300)
+    assert clipped.startswith("START ") and clipped.endswith(" exit code 1")
+    assert len(clipped) <= 300 and "characters not shown" in clipped
+    assert peer._clip("short", 300) == "short"
+
+
+def test_a_long_turn_is_cut_shorter_before_any_call_is_dropped():
+    calls = [f"RESULT: run {n} " + "x" * 3000 + f" exit {n}" for n in range(40)]  # 120,000 characters
+    shown, dropped = peer._fit(calls, peer.CHAT_EVIDENCE_CHARS)
+    assert dropped == 0 and len(shown) == 40
+    assert sum(len(part) + 1 for part in shown) <= peer.CHAT_EVIDENCE_CHARS
+    assert min(len(part) for part in shown) > 600  # the largest cut that fits, not the smallest
+    assert all(part.startswith(f"RESULT: run {n} ") and part.endswith(f" exit {n}")
+               for n, part in enumerate(shown))
+    shown, dropped = peer._fit(calls * 20, peer.CHAT_EVIDENCE_CHARS)  # 800 calls cannot all fit
+    assert dropped > 0 and shown[-1].endswith(" exit 39")
+
+
+def test_the_reviewer_is_told_when_part_of_the_turn_is_missing(tmp_path):
+    steps = [("user", "first question"), ("say", "A" * 15000), ("user", "second question"),
+             ("say", "B" * 15000), ("user", "Run everything.")]
+    for n in range(700):
+        steps += [("call", f"step {n}"), ("result", "y" * 200)]
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(turn(*steps, ("say", LONG_ANSWER)))
+    context = peer.chat_context(str(transcript))
+    assert context["items"] == 1400 and context["dropped"] > 0
+    assert context["evidence"].startswith(f"[{context['dropped']} earlier tool calls")
+    assert "step 699" in context["evidence"]
+    assert context["history_cut"] and context["history"].startswith(f"[{context['history_cut']} earlier messages")
+    assert "not shown" in peer.CHAT_INSTRUCTIONS
+
+
+def test_every_review_and_every_skipped_turn_is_logged(repo, tmp_path, monkeypatch, capsys):
+    def ask(name, instructions, content, use, author):
+        if name == "codex":
+            peer.failed("usage limit, resets Dec 3rd")
+            return None
+        return REJECT
+
+    monkeypatch.setattr(peer, "ask_peer", ask)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    event = {"cwd": str(folder), "session_id": "log-1", "transcript_path": str(transcript)}
+    assert run_stop(monkeypatch, capsys, "claude", dict(event))["decision"] == "block"
+    short = claude_transcript(tmp_path / "s.jsonl", "Thanks", "You're welcome.")
+    run_stop(monkeypatch, capsys, "claude", {**event, "transcript_path": str(short)})
+
+    review, skipped = logged(tmp_path)
+    assert (review["host"], review["mode"], review["session"], review["cwd"]) == ("claude", "chat", "log-1", str(folder))
+    assert (review["peer"], review["verdict"], review["findings"], review["blocked"]) == ("cursor", "changes_requested", 1, True)
+    assert [(t["peer"], t["result"]) for t in review["tried"]] == [("codex", "unavailable"), ("cursor", "changes_requested")]
+    assert review["tried"][0]["reason"] == "usage limit, resets Dec 3rd"
+    assert review["items"] == 2 and review["dropped"] == 0
+    assert skipped["skip"] == "answer too short to review" and "peer" not in skipped
+    assert LONG_ANSWER.strip() not in (tmp_path / "outcomes.jsonl").read_text()  # no conversation text
+
+
+def test_the_log_can_be_turned_off(repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LLMJURY_REVIEW_LOG", "off")
+    fake_peers(monkeypatch, {"codex": APPROVE})
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    run_stop(monkeypatch, capsys, "claude", {
+        "cwd": str(tmp_path), "session_id": "off", "transcript_path": str(transcript)})
+    assert logged(tmp_path) == []
+
+
+def test_a_cli_error_becomes_a_short_reason():
+    limit = ("hook: SessionStart\nERROR: You've hit your usage limit. Visit https://example.com/usage to "
+             "purchase more credits or try again at Dec 3rd, 2026 10:56 PM.")
+    assert peer.why(limit) == "usage limit, resets Dec 3rd, 2026 10:56 PM"
+    assert peer.why("Error: Not signed in. To authenticate, run:\n  tool login") == "not signed in"
+    assert peer.why("first line\nconnection refused") == "connection refused"
+    assert peer.why("") == "no usable reply"
+    reply = subprocess.CompletedProcess(["grok"], 1, "", "Error: Not signed in.\n")
+    assert peer.result_from_process(reply, "text") is None and peer.FAILURE["reason"] == "not signed in"
+
+
+def test_the_person_hears_once_when_a_reviewer_is_out(repo, tmp_path, monkeypatch, capsys):
+    answers = {"cursor": APPROVE}
+
+    def ask(name, instructions, content, use, author):
+        if name == "codex":
+            peer.failed("usage limit, resets Dec 3rd")
+        return answers.get(name)
+
+    monkeypatch.setattr(peer, "ask_peer", ask)
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    event = {"cwd": str(tmp_path), "session_id": "n", "transcript_path": str(transcript)}
+    first = run_stop(monkeypatch, capsys, "claude", dict(event))
+    assert first == {"systemMessage": "Peer review: Codex is out (usage limit, resets Dec 3rd). "
+                                      "Cursor reviewed this turn instead."}
+    assert run_stop(monkeypatch, capsys, "claude", dict(event)) is None  # said once, not every turn
+    answers["cursor"] = REJECT
+    blocked = run_stop(monkeypatch, capsys, "claude", dict(event))
+    assert blocked["decision"] == "block" and "systemMessage" not in blocked
+
+
+def test_the_person_hears_when_no_reviewer_answered(repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(peer, "ask_peer", lambda *a: peer.failed("timed out after 70s"))
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    out = run_stop(monkeypatch, capsys, "claude", {
+        "cwd": str(tmp_path), "session_id": "none", "transcript_path": str(transcript)})
+    assert "No reviewer answered, so this turn was not reviewed." in out["systemMessage"]
+    assert "Codex is out (timed out after 70s)" in out["systemMessage"]
+    assert logged(tmp_path)[-1]["peer"] is None
+
+
+def test_report_sums_up_the_log(repo, tmp_path, monkeypatch, capsys):
+    def ask(name, instructions, content, use, author):
+        if name == "codex":
+            peer.failed("usage limit, resets Dec 3rd")
+            return None
+        return REJECT
+
+    monkeypatch.setattr(peer, "ask_peer", ask)
+    transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
+    short = claude_transcript(tmp_path / "s.jsonl", "Thanks", "You're welcome.")
+    for path in (transcript, transcript, short):
+        run_stop(monkeypatch, capsys, "claude", {
+            "cwd": str(tmp_path), "session_id": "r", "transcript_path": str(path)})
+    text = peer.report(7)
+    assert "3 turns ended, 2 sent to a reviewer, 1 not." in text
+    assert "Not sent: answer too short to review 1." in text
+    assert "Answers: 2 sent, 2 came back with findings (100%), 0 approved, 0 got no reviewer" in text
+    assert "Answered by: Cursor 2." in text
+    assert "Codex could not answer 2 times: usage limit, resets Dec 3rd 2." in text
+    assert peer.report(7, now=time.time() + 30 * 86400).startswith("Peer review, last 7 days: 0 turns ended")
+
+
+def capture_diffs(monkeypatch):
+    sent = []
+    monkeypatch.setattr(peer, "ask_peer", lambda name, instructions, content, use, author:
+                        sent.append(content) or APPROVE)
+    return sent
+
+
+COMMIT = ("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm")
+
+
+def test_first_review_leaves_out_files_changed_before_the_session(repo, tmp_path, monkeypatch, capsys):
+    sent = capture_diffs(monkeypatch)
+    (repo / "notes.go").write_text("package main\n// someone's unfinished edit\n")
+    earlier = time.time() - 3600
+    os.utime(repo / "notes.go", (earlier, earlier))
+    monkeypatch.setattr(peer, "session_started", lambda _transcript: time.time() - 60)
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    run_stop(monkeypatch, capsys, "codex", {"cwd": str(repo), "session_id": "first", "transcript_path": "t"})
+    assert len(sent) == 1 and "return -1" in sent[0] and "unfinished edit" not in sent[0]
+    row = logged(tmp_path)[-1]
+    assert (row["mode"], row["paths"], row["not_own"]) == ("diff", 2, 1)
+
+
+def test_session_start_comes_from_the_transcript(tmp_path, monkeypatch):
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps({"type": "summary"}) + "\n"
+                          + json.dumps({"type": "user", "timestamp": "2026-11-30T08:00:00.000Z"}) + "\n")
+    written = calendar.timegm((2026, 11, 30, 8, 0, 0))
+    assert peer.first_timestamp(str(transcript)) == written
+    # The file is newer than its first message, as a resumed or copied transcript is.
+    assert peer.session_started(str(transcript)) == written
+    assert peer.session_started(str(tmp_path / "missing.jsonl")) is None
+    assert peer.session_started(None) is None and peer.first_timestamp(None) is None
+    # Where the system keeps no creation time (Linux), the transcript's first time is used.
+    monkeypatch.setattr(peer.os, "stat", lambda _path: os.stat_result((0,) * 10))
+    assert peer.session_started(str(transcript)) == written
+    undated = tmp_path / "undated.jsonl"
+    undated.write_text("{}\n")
+    assert peer.session_started(str(undated)) is None
+
+
+def test_changes_that_arrive_with_a_merge_are_not_blamed_on_the_author(repo, tmp_path, monkeypatch, capsys):
+    sent = capture_diffs(monkeypatch)
+    event = {"cwd": str(repo), "session_id": "merge"}
+    run_stop(monkeypatch, capsys, "codex", dict(event))  # nothing changed yet: the snapshot is kept
+    assert sent == []
+    # A teammate's older commit lands on the branch through a merge while the author edits a file.
+    git(repo, "checkout", "-q", "-b", "theirs")
+    (repo / "theirs.go").write_text("package main\n\nfunc theirs() int { return 7 }\n")
+    git(repo, "add", ".")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00")
+    git(repo, *COMMIT, "their work")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    git(repo, "checkout", "-q", "-")
+    git(repo, "merge", "-q", "theirs")
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    assert len(sent) == 1 and "return -1" in sent[0] and "theirs()" not in sent[0]
+    assert logged(tmp_path)[-1]["not_own"] == 1
+
+
+def test_a_turn_that_only_merged_others_work_gets_no_code_review(repo, tmp_path, monkeypatch, capsys):
+    sent = capture_diffs(monkeypatch)
+    event = {"cwd": str(repo), "session_id": "pull"}
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    git(repo, "checkout", "-q", "-b", "theirs")
+    (repo / "theirs.go").write_text("package main\n")
+    git(repo, "add", ".")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00")
+    git(repo, *COMMIT, "their work")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    git(repo, "checkout", "-q", "-")
+    git(repo, "merge", "-q", "theirs")
+    assert run_stop(monkeypatch, capsys, "codex", dict(event)) is None and sent == []
+
+
+def test_the_authors_own_commit_is_still_reviewed(repo, tmp_path, monkeypatch, capsys):
+    sent = capture_diffs(monkeypatch)
+    event = {"cwd": str(repo), "session_id": "own"}
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    (repo / "mine.go").write_text("package main\n\nfunc mine() int { return 3 }\n")
+    git(repo, "add", ".")
+    git(repo, *COMMIT, "my work")
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    assert len(sent) == 1 and "mine()" in sent[0]
+    assert logged(tmp_path)[-1]["not_own"] == 0
+
+
+def test_a_conflict_the_author_resolved_in_a_merge_is_reviewed(repo, tmp_path, monkeypatch, capsys):
+    sent = capture_diffs(monkeypatch)
+    event = {"cwd": str(repo), "session_id": "conflict"}
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 1 }\n")
+    git(repo, "add", ".")
+    git(repo, *COMMIT, "mine")
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    git(repo, "checkout", "-q", "-b", "theirs", "HEAD~1")
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 2 }\n")
+    (repo / "theirs.go").write_text("package main\n")
+    git(repo, "add", ".")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00")
+    git(repo, *COMMIT, "theirs")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    git(repo, "checkout", "-q", "-")
+    merge = subprocess.run(["git", "merge", "-q", "theirs"], cwd=repo, capture_output=True)
+    assert merge.returncode != 0  # both sides changed main.go
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 12 }\n")
+    git(repo, "add", ".")
+    git(repo, *COMMIT, "merge theirs")
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    assert len(sent) == 1 and "return 12" in sent[0] and "theirs.go" not in sent[0]
+
+
+def test_a_remote_on_the_persons_own_server_or_disk_keeps_reviews_on(repo, tmp_path):
+    git(repo, "remote", "add", "vm", "deploy-box:/opt/git/some-app.git")
+    assert peer.location_allowed(str(repo)) is False  # an unknown server could be a client's
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "hosts": ["deploy-box"]})
+    assert peer.location_allowed(str(repo)) is True
+    git(repo, "remote", "add", "long-form", "ssh://git@deploy-box:2222/opt/git/some-app.git")
+    assert peer.location_allowed(str(repo)) is True
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    git(mirror, "init", "-q")
+    git(mirror, "remote", "add", "origin", "git@github.com:example-org/some-app.git")
+    git(repo, "remote", "add", "local", str(mirror))
+    assert peer.location_allowed(str(repo)) is True   # a local copy of an allowed repository
+    git(mirror, "remote", "add", "client", "https://github.com/some-client/app.git")
+    assert peer.location_allowed(str(repo)) is False  # unless that copy has a client's remote
+    git(repo, "remote", "remove", "local")
+    git(repo, "remote", "add", "elsewhere", "git@gitlab.com:example-org/app.git")
+    assert peer.location_allowed(str(repo)) is False  # other hosting sites are not the person's servers
+
+
+def test_reviewers_run_without_the_persons_hooks(repo, tmp_path, monkeypatch):
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append([str(part) for part in command])
+        return subprocess.CompletedProcess(command, 1, "", "ERROR: You've hit your usage limit.")
+
+    monkeypatch.setattr(peer.subprocess, "run", fake_run)
+    monkeypatch.setattr(peer, "codex_path", lambda: "codex")
+    assert peer.ask_codex("instructions", "content", str(tmp_path), None) is None
+    codex = commands[-1]
+    assert codex[codex.index("exec") + 1:codex.index("exec") + 4] == ["--skip-git-repo-check", "--disable", "hooks"]
+    assert peer.FAILURE["reason"] == "usage limit"
+
+    assert peer.ask_claude("instructions", "content", str(tmp_path), None) is None
+    claude = commands[-1]
+    assert json.loads(claude[claude.index("--settings") + 1]) == {"disableAllHooks": True}
+    assert claude[claude.index("--tools") + 1] == ""
+
+
+def test_devin_reviews_without_the_persons_hooks(repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    install_devin(home, "1.0.0")
+    settings = home / ".config" / "devin" / "config.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"hooks": {"SessionStart": [{"command": "remember"}]},
+                                    "permissions": {"allow": ["Read"]}}))
+    monkeypatch.setattr(peer, "ROOT", home)
+    monkeypatch.setattr(peer.shutil, "which", lambda _name: None)
+    seen = {}
+
+    def fake_run(command, *, cwd, env=None, text=None, timeout=70):
+        used = Path(str(command[command.index("--config") + 1]))
+        seen.update(settings=json.loads(used.read_text()), inside_workspace=str(used).startswith(str(cwd)))
+        return subprocess.CompletedProcess(command, 0, json.dumps(APPROVE), "")
+
+    monkeypatch.setattr(peer, "run", fake_run)
+    assert peer.ask_devin("PROMPT", str(tmp_path / "scratch"), None) == APPROVE
+    assert seen == {"settings": {"permissions": {"allow": ["Read"]}}, "inside_workspace": False}
+    assert "hooks" in json.loads(settings.read_text())  # the person's own file is untouched
