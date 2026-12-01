@@ -1008,3 +1008,41 @@ def test_a_slow_chain_stops_at_the_time_budget(repo, tmp_path, monkeypatch, caps
     assert peer.ask_chain("claude", "review", "x", "y") == (None, None)
     tried = peer.LAST["tried"]
     assert tried[0]["peer"] == "codex" and all(t["reason"] == "review time budget spent" for t in tried[1:])
+
+
+def test_a_teammates_recent_pr_that_arrives_by_merge_is_not_the_authors(repo, tmp_path, monkeypatch, capsys):
+    """The case from the screenshot: a PR merged on GitHub after the last review, brought in by
+    the author's own `git merge origin/main`, was reviewed as the author's change."""
+    sent = capture_diffs(monkeypatch)
+    event = {"cwd": str(repo), "session_id": "pr151"}
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    teammate_commit(repo, tmp_path, "usage.go", "package main\n\n// 0/min before a minute of reads\n",
+                    "fix: keep Usage throughput from sticking (#151)")  # dated now, not old
+    git(repo, "merge", "-q", "--no-edit", "FETCH_HEAD")
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    assert len(sent) == 1 and "return -1" in sent[0] and "usage.go" not in sent[0]
+
+
+def test_a_snapshot_saved_before_the_head_record_still_filters(repo, tmp_path, monkeypatch, capsys):
+    sent = capture_diffs(monkeypatch)
+    event = {"cwd": str(repo), "session_id": "legacy"}
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    for record_file in (tmp_path / "state").glob("*.head"):
+        record_file.unlink()  # as left by the hook version before this one
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{int(time.time()) + 120} +0000")  # minutes later
+    teammate_commit(repo, tmp_path, "theirs.go", "package main\n", "their work")
+    git(repo, "merge", "-q", "--no-edit", "FETCH_HEAD")
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    run_stop(monkeypatch, capsys, "codex", dict(event))
+    assert len(sent) == 1 and "theirs.go" not in sent[0] and "return -1" in sent[0]
+
+
+def teammate_commit(repo, tmp_path, name, text, message):
+    """A commit made in someone else's clone and fetched here, as a merged PR arrives."""
+    other = tmp_path / f"teammate-{name}"
+    subprocess.run(["git", "clone", "-q", str(repo), str(other)], check=True, capture_output=True)
+    (other / name).write_text(text)
+    git(other, "add", ".")
+    git(other, *COMMIT, message)
+    git(repo, "fetch", "-q", str(other), "HEAD")

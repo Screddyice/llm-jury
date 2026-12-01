@@ -635,6 +635,10 @@ def read_baseline(state):
     yet; head and time are the commit that was checked out at the last review and when it ran."""
     baseline = {"first": not state.exists(), "head": None, "time": None}
     try:
+        baseline["time"] = state.stat().st_mtime  # a snapshot saved before the .head file existed
+    except OSError:
+        pass
+    try:
         head, _, stamp = state.with_suffix(".head").read_text(encoding="utf-8").partition(" ")
         baseline.update(head=head.strip() or None, time=float(stamp))
     except (OSError, ValueError):
@@ -707,21 +711,54 @@ def not_own(cwd, paths, after, baseline, transcript):
             except OSError:
                 pass  # deleted: there is no way to tell when, so it is reviewed
         return old
-    previous, since = baseline.get("head"), baseline.get("time")
+    since = baseline.get("time")
     head = run(["/usr/bin/git", "-C", cwd, "rev-parse", "--verify", "-q", "HEAD"], cwd=cwd, timeout=5)
-    if not previous or not since or head is None or head.returncode != 0 or head.stdout.strip() == previous:
+    log = head_log(cwd)
+    if not since or head is None or head.returncode != 0 or log is None:
         return set()
+    # Where HEAD stood at the last review: the saved record, or else the checkout's reflog.
+    previous = baseline.get("head") or next((commit for commit, stamp, _ in log if stamp <= since), None)
     current = head.stdout.strip()
+    if not previous or current == previous:
+        return set()
     listing = ["--name-only", "--no-renames", "--relative", "-z"]
     moved = _names(cwd, "diff", *listing, previous, current, "--", ".")
     edited = _names(cwd, "diff", *listing, current, after, "--", ".")
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(since))
-    # --cc lists, for a merge commit, only the files whose conflicts the author resolved.
-    recent = _names(cwd, "log", f"--since={stamp}", "--cc", "--format=", *listing,
-                    f"{previous}...{current}", "--", ".")
-    if moved is None or edited is None or recent is None:
+    if moved is None or edited is None:
         return set()
-    return {name for name in paths if name in moved and name not in edited and name not in recent}
+    # The author's own commits since the last review are the ones it made in this checkout.
+    # Commits a merge, pull or rebase brought in never appear here, whatever their date: a
+    # teammate's PR merged on GitHub an hour ago is still not the author's work.
+    own = set()
+    for commit, stamp, action in log:
+        if stamp < int(since):  # the reflog keeps whole seconds; a tie counts as the author's
+            break
+        if OWN_ACTION.match(action) and "Fast-forward" not in action:
+            # --cc lists, for a merge commit, only the files whose conflicts the author resolved.
+            files = _names(cwd, "diff-tree", "-r", "--cc", "--no-commit-id", *listing, commit)
+            if files is None:
+                return set()
+            own |= files
+    return {name for name in paths if name in moved and name not in edited and name not in own}
+
+
+OWN_ACTION = re.compile(r"^(commit|merge |pull|cherry-pick|revert|rebase( -i)? \((pick|reword|edit|squash|fixup|continue|finish)\))")
+
+
+def head_log(cwd, limit=500):
+    """[(commit, unix time, action)] from the checkout's HEAD reflog, newest first; None on failure."""
+    listed = run(["/usr/bin/git", "-C", cwd, "log", "-g", f"-n{limit}", "--date=unix",
+                  "--format=%H%x09%gd%x09%gs", "HEAD"], cwd=cwd, timeout=10)
+    if listed is None or listed.returncode != 0:
+        return None
+    entries = []
+    for line in listed.stdout.splitlines():
+        commit, _, rest = line.partition("\t")
+        ref, _, action = rest.partition("\t")
+        stamp = re.search(r"@\{(\d+)\}", ref)
+        if stamp:
+            entries.append((commit, int(stamp.group(1)), action))
+    return entries
 
 
 def safe_diff(cwd, before, after, baseline=None, transcript=None):

@@ -456,7 +456,10 @@ use → peer list) and `models` (peer → use → model, or a per-author dict wi
   began. Later it leaves out files that changed only because `HEAD` moved: a merge, pull,
   rebase or branch switch that brought in commits older than the last review. A file the
   author also edited, committed or resolved a conflict in stays in, and submodule pointer
-  changes stay out. In the November 2026 audit, the author's main objection in 43 of 150
+  changes stay out. The author's commits are the ones its own checkout's reflog records
+  (`commit`, `merge`, `rebase (pick)` and the like) since the last review. A teammate's PR
+  that arrives through a fetch and merge counts as someone else's, however recent its
+  commit date. When a session's snapshot has no saved commit, the reflog supplies it. In the November 2026 audit, the author's main objection in 43 of 150
   code reviews with findings was that the flagged change was not its own. When nothing of
   the author's is left, the hook reviews the answer instead.
 - A reviewer runs without your own hooks: Codex with `--disable hooks`, Claude with
