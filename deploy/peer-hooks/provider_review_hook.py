@@ -137,7 +137,7 @@ USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
 # Claude Code desktop wraps text the person pasted; it is still the person's message.
 PASTED = re.compile(r"^\s*<pasted_content\b")
 # Reminders Claude Code puts in front of, or around, the person's own text.
-REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+REMINDER = re.compile(r"<(system-reminder|t3_code_instructions)>.*?</\1>", re.S)
 NOTE = "AGENT NOTE (said earlier in this turn): "
 
 LOG_MAX_BYTES = 5_000_000
@@ -428,6 +428,17 @@ def transcript_entries(path):
             role, content = item["message"].get("role"), item["message"].get("content")  # Claude Code
         elif item.get("role") in ("user", "assistant") and isinstance(item.get("message"), dict):
             role, content = item["role"], item["message"].get("content")  # Cursor
+        elif item.get("type") in ("user", "assistant", "tool_result") and "content" in item:  # Grok
+            if item.get("synthetic_reason"):
+                continue  # text Grok injected, not the person's
+            if item["type"] == "tool_result":
+                entries.append(("tool", f"RESULT: {_clip(_tool_text(item['content']), CHAT_TOOL_ITEM_CHARS)}"))
+                continue
+            role, content = item["type"], item["content"]
+            for call in item.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    entries.append(("tool", f"CALL {call.get('name', 'tool')}: "
+                                    f"{_clip(_tool_text(call.get('arguments', '')), CHAT_TOOL_ITEM_CHARS)}"))
         else:
             continue
         entries.extend(_tool_entries(content))
@@ -446,7 +457,7 @@ def prompt_text(text):
     """The person's own words, or None for context, reminders and tool output agents inject."""
     query = USER_QUERY.search(text)
     if query:
-        return query.group(1).strip() or None
+        return REMINDER.sub("", query.group(1)).strip() or None
     text = REMINDER.sub("", text).strip()
     if not text:
         return None
@@ -810,21 +821,34 @@ def safe_diff(cwd, before, after, baseline=None, transcript=None):
     return "" if SECRET_MARKER.search(diff) else diff
 
 
+def _review_objects(raw):
+    """JSON objects in a reply: the whole reply first, then each object found inside prose or a
+    code fence. Peers often wrap the review in a sentence or a ```json block."""
+    try:
+        yield json.loads(raw)
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    start = raw.find("{")
+    while start != -1:
+        try:
+            data, _end = decoder.raw_decode(raw, start)
+            yield data
+        except ValueError:
+            pass
+        start = raw.find("{", start + 1)
+
+
 def result_from_text(raw):
     if not isinstance(raw, str):
         return None
     raw = raw.strip()
     if raw.startswith("```") and raw.endswith("```"):
         raw = raw.partition("\n")[2][:-3].strip()
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    if not validate_review(data):
-        return None
-    if bool(data["findings"]) != (data["verdict"] == "changes_requested"):
-        return None
-    return data
+    for data in _review_objects(raw):
+        if validate_review(data) and bool(data["findings"]) == (data["verdict"] == "changes_requested"):
+            return data
+    return None
 
 
 def usable(result):

@@ -1141,3 +1141,41 @@ def test_the_jev_confidence_threshold_comes_from_the_config(repo, tmp_path):
         assert peer.jev_confidence() == 0.80
     close = {"choice": "skip", "confidence": 0.9, "probabilities": {"skip": 0.55, "review": 0.45}}
     assert peer.settled(close, 0.5) is None  # the 0.20 lead still applies
+
+
+def test_a_grok_transcript_turn_is_read(tmp_path):
+    transcript = tmp_path / "chat_history.jsonl"
+    transcript.write_text("\n".join(json.dumps(line) for line in [
+        {"type": "system", "content": "You are Grok."},
+        {"type": "user", "content": [{"type": "text", "text": "<user_info>os</user_info>"}]},
+        {"type": "user", "prompt_index": 0, "content": [{"type": "text", "text":
+            "<user_query>\nIs CI green on #12?\n</user_query>"}]},
+        {"type": "user", "synthetic_reason": "reminder", "content": [{"type": "text", "text": "Use the tools."}]},
+        {"type": "reasoning", "summary": []},
+        {"type": "assistant", "content": "Checking.", "tool_calls": [
+            {"id": "c1", "name": "run_command", "arguments": "{\"command\": \"gh pr checks 12\"}"}]},
+        {"type": "tool_result", "tool_call_id": "c1", "content": "test pass"},
+        {"type": "assistant", "content": "Yes, every check on #12 passed."},
+    ]))
+    context = peer.chat_context(str(transcript))
+    assert context["prompt"] == "Is CI green on #12?"
+    assert context["answer"] == "Yes, every check on #12 passed."
+    assert "gh pr checks 12" in context["evidence"] and "test pass" in context["evidence"]
+    assert "Use the tools." not in context["evidence"] + context["history"]
+
+
+def test_a_review_wrapped_in_prose_or_a_fence_is_read():
+    review = json.dumps(REJECT)
+    assert peer.result_from_text(f"Here is my review:\n{review}\nThanks.") == REJECT
+    assert peer.result_from_text(f"Summary below.\n```json\n{review}\n```") == REJECT
+    assert peer.result_from_text('{"note": 1} then ' + review) == REJECT
+    assert peer.result_from_text("no json here") is None
+    bad = json.dumps({"verdict": "approve", "summary": "x", "findings": ["a.py: still wrong"]})
+    assert peer.result_from_text(bad) is None  # an approval that lists findings stays invalid
+
+
+def test_t3_instructions_are_not_part_of_the_request():
+    text = ("<user_query>\n<t3_code_instructions>\nPrefer assumptions.\n</t3_code_instructions>\n"
+            "Merge PR 4.\n</user_query>")
+    assert peer.prompt_text(text) == "Merge PR 4."
+    assert peer.prompt_text("<t3_code_instructions>x</t3_code_instructions>\nShip it") == "Ship it"

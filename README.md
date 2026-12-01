@@ -453,7 +453,8 @@ use → peer list) and `models` (peer → use → model, or a per-author dict wi
   submodule of one, stays off too, as does a checkout git refuses to read.
 - When a turn changed code in a checkout whose remotes are all yours, the peer reviews the
   diff. Otherwise it reviews the chat: your last request and the agent's final answer,
-  read from the agent's transcript (Claude Code, Codex and Cursor formats). Answers shorter
+  read from the agent's transcript (Claude Code, Codex, Cursor and Grok formats; Grok's
+  injected `synthetic_reason` messages and T3's `<t3_code_instructions>` block are left out). Answers shorter
   than `minAnswerChars`, and turns containing a secret, are skipped. Problems the peer
   finds come back to the agent as one follow-up, like code findings.
 - A code review covers what the author changed, which is less than what changed in the
@@ -479,6 +480,7 @@ use → peer list) and `models` (peer → use → model, or a per-author dict wi
   Session markers live in `~/.llmjury/peer-consult/`.
 - Every peer answer is advisory. A missing CLI, a timeout or an error lets the turn
   continue. `LLMJURY_CROSS_REVIEW=off` pauses all of it.
+- A peer's review is read even when it wraps the JSON in a sentence or a code fence.
 - Consultations and first-edit reviews ask the peer a second time when its first reply
   can't be used. In live testing, about one Cursor reply in five came back in a shape
   that failed validation; a single retry clears most of these.
