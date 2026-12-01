@@ -493,7 +493,7 @@ review, who answered, and how often each peer was out and why.
 
 In Claude Code the hook also tells you when a reviewer is out for a reason that lasts (a
 spent usage limit or a missing login), or when no reviewer answered at all. The line reads
-like `Stop says: Peer review: Codex is out (usage limit, resets Dec 3rd, 2026 10:56 PM).
+like `Stop says: Peer review: Codex is out (usage limit, resets Jan 5th, 2027 9:00 AM).
 Cursor reviewed this turn instead.` It appears at most once per cause in 12 hours, and only
 on a turn the review did not block.
 

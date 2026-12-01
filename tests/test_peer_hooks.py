@@ -618,7 +618,7 @@ def test_the_reviewer_is_told_when_part_of_the_turn_is_missing(tmp_path):
 def test_every_review_and_every_skipped_turn_is_logged(repo, tmp_path, monkeypatch, capsys):
     def ask(name, instructions, content, use, author):
         if name == "codex":
-            peer.failed("usage limit, resets Dec 3rd")
+            peer.failed("usage limit, resets Jan 5th")
             return None
         return REJECT
 
@@ -635,7 +635,7 @@ def test_every_review_and_every_skipped_turn_is_logged(repo, tmp_path, monkeypat
     assert (review["host"], review["mode"], review["session"], review["cwd"]) == ("claude", "chat", "log-1", str(folder))
     assert (review["peer"], review["verdict"], review["findings"], review["blocked"]) == ("cursor", "changes_requested", 1, True)
     assert [(t["peer"], t["result"]) for t in review["tried"]] == [("codex", "unavailable"), ("cursor", "changes_requested")]
-    assert review["tried"][0]["reason"] == "usage limit, resets Dec 3rd"
+    assert review["tried"][0]["reason"] == "usage limit, resets Jan 5th"
     assert review["items"] == 2 and review["dropped"] == 0
     assert skipped["skip"] == "answer too short to review" and "peer" not in skipped
     assert LONG_ANSWER.strip() not in (tmp_path / "outcomes.jsonl").read_text()  # no conversation text
@@ -652,8 +652,8 @@ def test_the_log_can_be_turned_off(repo, tmp_path, monkeypatch, capsys):
 
 def test_a_cli_error_becomes_a_short_reason():
     limit = ("hook: SessionStart\nERROR: You've hit your usage limit. Visit https://example.com/usage to "
-             "purchase more credits or try again at Dec 3rd, 2026 10:56 PM.")
-    assert peer.why(limit) == "usage limit, resets Dec 3rd, 2026 10:56 PM"
+             "purchase more credits or try again at Jan 5th, 2027 9:00 AM.")
+    assert peer.why(limit) == "usage limit, resets Jan 5th, 2027 9:00 AM"
     assert peer.why("Error: Not signed in. To authenticate, run:\n  tool login") == "not signed in"
     assert peer.why("first line\nconnection refused") == "connection refused"
     assert peer.why("") == "no usable reply"
@@ -666,14 +666,14 @@ def test_the_person_hears_once_when_a_reviewer_is_out(repo, tmp_path, monkeypatc
 
     def ask(name, instructions, content, use, author):
         if name == "codex":
-            peer.failed("usage limit, resets Dec 3rd")
+            peer.failed("usage limit, resets Jan 5th")
         return answers.get(name)
 
     monkeypatch.setattr(peer, "ask_peer", ask)
     transcript = claude_transcript(tmp_path / "t.jsonl", "What does avg return?", LONG_ANSWER)
     event = {"cwd": str(tmp_path), "session_id": "n", "transcript_path": str(transcript)}
     first = run_stop(monkeypatch, capsys, "claude", dict(event))
-    assert first == {"systemMessage": "Peer review: Codex is out (usage limit, resets Dec 3rd). "
+    assert first == {"systemMessage": "Peer review: Codex is out (usage limit, resets Jan 5th). "
                                       "Cursor reviewed this turn instead."}
     assert run_stop(monkeypatch, capsys, "claude", dict(event)) is None  # said once, not every turn
     answers["cursor"] = REJECT
@@ -694,7 +694,7 @@ def test_the_person_hears_when_no_reviewer_answered(repo, tmp_path, monkeypatch,
 def test_report_sums_up_the_log(repo, tmp_path, monkeypatch, capsys):
     def ask(name, instructions, content, use, author):
         if name == "codex":
-            peer.failed("usage limit, resets Dec 3rd")
+            peer.failed("usage limit, resets Jan 5th")
             return None
         return REJECT
 
@@ -709,7 +709,7 @@ def test_report_sums_up_the_log(repo, tmp_path, monkeypatch, capsys):
     assert "Not sent: answer too short to review 1." in text
     assert "Answers: 2 sent, 2 came back with findings (100%), 0 approved, 0 got no reviewer" in text
     assert "Answered by: Cursor 2." in text
-    assert "Codex could not answer 2 times: usage limit, resets Dec 3rd 2." in text
+    assert "Codex could not answer 2 times: usage limit, resets Jan 5th 2." in text
     assert peer.report(7, now=time.time() + 30 * 86400).startswith("Peer review, last 7 days: 0 turns ended")
 
 
