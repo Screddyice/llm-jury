@@ -1085,11 +1085,24 @@ def jev_decide(text, questions, timeout=20):
     return None
 
 
-def settled(answer):
-    """JEV's choice, or None when it is not sure: confidence under 0.80 or a top-two gap under 0.20."""
+JEV_CONFIDENCE = 0.80  # the least confidence at which the hook acts on a JEV decision
+
+
+def jev_confidence():
+    """`jevConfidence` from the config (0.5 to 0.99), else 0.80."""
+    value = load_config().get("jevConfidence")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0.5 <= value <= 0.99:
+        return float(value)
+    return JEV_CONFIDENCE
+
+
+def settled(answer, least=None):
+    """JEV's choice, or None when it is not sure: confidence under the threshold (jevConfidence,
+    0.80 when unset) or a top-two gap under 0.20."""
+    least = jev_confidence() if least is None else least
     try:
         odds = sorted(answer["probabilities"].values(), reverse=True)
-        if answer["confidence"] < 0.80 or (len(odds) > 1 and odds[0] - odds[1] < 0.20):
+        if answer["confidence"] < least or (len(odds) > 1 and odds[0] - odds[1] < 0.20):
             return None
         return answer["choice"] if answer["choice"] != "needs_review" else None
     except (KeyError, TypeError, AttributeError):
@@ -1152,6 +1165,7 @@ def route(author, peers, summary, may_skip):
         return False, peers
     answers = result["answers"]
     decision["cost"] = (result.get("usage") or {}).get("cost")
+    decision["threshold"] = jev_confidence()
     skip = may_skip and settled(answers.get("review_needed", {})) == "skip"
     first = settled(answers.get("reviewer", {})) if "reviewer" in answers else None
     decision.update(skip=skip, first=first if first in peers else None)

@@ -1129,3 +1129,15 @@ def test_a_peer_that_is_out_is_left_alone_for_a_while(repo, tmp_path, monkeypatc
     assert calls == ["codex", "grok"] + ["grok"]  # the second ask does not wait on Codex again
     assert peer.LAST["tried"][0] == {"peer": "codex", "secs": 0, "result": "unavailable",
                                      "reason": "still out from an earlier try"}
+
+
+def test_the_jev_confidence_threshold_comes_from_the_config(repo, tmp_path):
+    answer = {"choice": "skip", "confidence": 0.72, "probabilities": {"skip": 0.8, "review": 0.2}}
+    assert peer.jev_confidence() == 0.80 and peer.settled(answer) is None
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "jevConfidence": 0.7})
+    assert peer.jev_confidence() == 0.7 and peer.settled(answer) == "skip"
+    for bad in (0.3, 1.5, "0.7", True):  # out of range or not a number: the default holds
+        write_config(tmp_path / "home", {**OWNER_CONFIG, "jevConfidence": bad})
+        assert peer.jev_confidence() == 0.80
+    close = {"choice": "skip", "confidence": 0.9, "probabilities": {"skip": 0.55, "review": 0.45}}
+    assert peer.settled(close, 0.5) is None  # the 0.20 lead still applies

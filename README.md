@@ -344,7 +344,8 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   "cursorSecondary": {"instance": "t3-instance-id", "project": "~/path/to/project"},
   "chatReview": {"minAnswerChars": 200},
   "reviewRounds": 3,
-  "jevRouting": true
+  "jevRouting": true,
+  "jevConfidence": 0.8
 }
 ```
 
@@ -359,6 +360,8 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   3 when unset).
 - `jevRouting` is optional: `false` stops JEV from choosing which turns get reviewed and by
   whom.
+- `jevConfidence` is optional: the least JEV confidence the hook acts on, from 0.5 to 0.99
+  (0.80 when unset). Lower skips more turns; higher reviews more.
 - `claudeConfigDir` is optional. It picks the Claude profile the reviewer runs under;
   without it the reviewer uses the caller's own profile.
 - `cursorSecondary` is optional: an alternate Cursor login used through T3 when the
@@ -516,7 +519,9 @@ question back to the person, or a change only to comments. JEV's pick goes first
 chain and the rest stay as the fallback. When JEV is missing, slow or unsure, the hook
 reviews in the default order. A fix pass is never skipped and goes back to the reviewer
 that asked for it. In testing, a decision took about 1 second and cost about $0.00003.
-Set `"jevRouting": false` to turn routing off.
+Set `"jevRouting": false` to turn routing off. `jevConfidence` (0.5 to 0.99, 0.80 when unset) sets the
+confidence JEV needs before the hook acts on its answer, for skips and reviewer picks alike.
+The 0.20 lead still applies.
 
 A reviewer that answers with a lasting failure is left alone for a while instead of being
 asked every turn: an hour after a usage limit, six hours after a missing login.
