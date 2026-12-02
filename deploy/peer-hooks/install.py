@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = ("provider_review_hook.py", "peer_consult_mcp.py")
 OURS = ("provider_review_hook.py", "peer_consult_mcp.py", "review-hook --host codex")
 REVIEW_TIMEOUT = 600
+REVIEW_ROUNDS = 3  # fix passes a review may ask for in one turn; Cursor enforces it with loop_limit
 EDIT_TIMEOUT = 300
 
 
@@ -146,7 +147,7 @@ def install(home, python, dry_run=False):
             set_flat_hook(data, "postToolUse", {"command": edit("cursor"), "timeout": EDIT_TIMEOUT,
                                                 "matcher": "Write|Edit|StrReplace|ApplyPatch"})
             set_flat_hook(data, "stop", {"command": review("cursor"), "timeout": REVIEW_TIMEOUT,
-                                         "loop_limit": 1})
+                                         "loop_limit": REVIEW_ROUNDS})
         out.json(cursor / "hooks.json", cursor_hooks)
         out.json(cursor / "mcp.json", lambda d: d.setdefault("mcpServers", {}).__setitem__(
             "peer-consult", mcp_server(python, lib, "cursor")))
