@@ -1479,7 +1479,8 @@ def report(days=7, now=None):
     """What the outcome log says about the last days, as text."""
     now = now or time.time()
     rows = _logged(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - days * 86400)))
-    turns = [row for row in rows if "skip" in row or row.get("mode") in ("diff", "chat")]
+    turns = [row for row in rows if row.get("mode") in ("diff", "chat")
+             or ("skip" in row and row.get("mode") != "first-edit")]
     skipped = [row for row in turns if "skip" in row]
     lines = [f"Peer review, last {days} days: {len(turns)} turns ended, "
              f"{len(turns) - len(skipped)} sent to a reviewer, {len(skipped)} not."]
@@ -1488,7 +1489,8 @@ def report(days=7, now=None):
     for mode, label in (("diff", "Code changes"), ("chat", "Answers"), ("first-edit", "First edits"),
                         ("consult", "Questions to a peer")):
         sent = [row for row in rows if row.get("mode") == mode and "skip" not in row]
-        if not sent:
+        refused = sum(1 for row in rows if row.get("mode") == mode and "skip" in row)
+        if not sent and not refused:
             continue
         answered = [row for row in sent if row.get("peer")]
         blocked = sum(1 for row in answered if row.get("verdict") == "changes_requested")
@@ -1496,7 +1498,8 @@ def report(days=7, now=None):
         took = sorted(row.get("secs", 0) for row in answered)
         lines.append(f"  {label}: {len(sent)} sent, {blocked} came back with findings{share}, "
                      f"{len(answered) - blocked} approved, {len(sent) - len(answered)} got no reviewer"
-                     + (f"; median {took[len(took) // 2]:.0f}s." if took else "."))
+                     + (f"; median {took[len(took) // 2]:.0f}s" if took else "")
+                     + (f"; {refused} refused before review." if refused else "."))
         if answered:
             lines.append(f"    Answered by: {_count(PEER_NAMES.get(row['peer'], row['peer']) for row in answered)}.")
     out = [(entry["peer"], entry.get("reason", "")) for row in rows for entry in row.get("tried", [])

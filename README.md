@@ -479,7 +479,9 @@ use → peer list) and `models` (peer → use → model, or a per-author dict wi
 - The first-edit review runs once per session, for common source files (Python, JS/TS,
   Go, Rust, Swift, Kotlin, Java, Ruby, SQL, CSS/HTML, YAML, Terraform and similar). It
   skips files under dot-folders, credential-looking paths, and edits containing secrets.
-  Session markers live in `~/.llmjury/peer-consult/`.
+  Session markers live in `~/.llmjury/peer-consult/`. A first edit refused before any peer is asked (a folder
+  outside the owners, a credential in the edit) adds one `first-edit` row to the outcome log,
+  and the report counts it as refused. Its marker stays, so the session does not retry.
 - Every peer answer is advisory. A missing CLI, a timeout or an error lets the turn
   continue. `LLMJURY_CROSS_REVIEW=off` pauses all of it.
 - A peer's review is read even when it wraps the JSON in a sentence or a code fence.

@@ -1199,3 +1199,30 @@ def test_a_grok_stop_reads_chat_history_whatever_file_it_names(repo, tmp_path, m
         out = run_stop(monkeypatch, capsys, "grok", event)
         assert out["decision"] == "block" and [c[0] for c in calls] == ["claude"]
     assert peer.grok_transcript(None, "../escape") is None
+
+
+def test_a_refused_first_edit_is_logged_once_and_keeps_its_marker(repo, tmp_path, monkeypatch):
+    calls = fake_peers(monkeypatch, {"codex": APPROVE})
+    git(repo, "remote", "add", "upstream", "https://github.com/someone-else/some-app.git")
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 9 }\n")
+    event = {"session_id": "refused", "tool_input": {"file_path": str(repo / "main.go")}}
+
+    first = consult.review_first_edit("claude", event, str(repo))
+    assert "outside the configured owners" in first and calls == []
+    row = logged(tmp_path)[-1]
+    assert (row["mode"], row["host"], row["session"], row["cwd"]) == ("first-edit", "claude", "refused", str(repo))
+    assert row["skip"].startswith("refused: This folder is a checkout outside the configured owners")
+
+    assert consult.review_first_edit("claude", event, str(repo)) == ""  # the marker still holds
+    assert len(logged(tmp_path)) == 1
+    assert "First edits: 0 sent" in peer.report(1) and "1 refused before review." in peer.report(1)
+    assert "0 turns ended" in peer.report(1)  # a first edit is not a turn
+
+
+def test_a_first_edit_no_peer_answered_is_logged_once(repo, tmp_path, monkeypatch):
+    fake_peers(monkeypatch, {})  # every peer unavailable: the chain logs it, the refusal path must not
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 8 }\n")
+    consult.review_first_edit("claude", {"session_id": "nopeer", "tool_input": {"file_path": str(repo / "main.go")}},
+                              str(repo))
+    rows = logged(tmp_path)
+    assert len(rows) == 1 and rows[0]["mode"] == "first-edit" and "skip" not in rows[0] and rows[0]["peer"] is None
