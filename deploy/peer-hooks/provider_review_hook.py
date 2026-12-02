@@ -1489,7 +1489,8 @@ def report(days=7, now=None):
     for mode, label in (("diff", "Code changes"), ("chat", "Answers"), ("first-edit", "First edits"),
                         ("consult", "Questions to a peer")):
         sent = [row for row in rows if row.get("mode") == mode and "skip" not in row]
-        refused = sum(1 for row in rows if row.get("mode") == mode and "skip" in row)
+        refused = sum(1 for row in rows if row.get("mode") == mode
+                      and str(row.get("skip", "")).startswith("refused: "))
         if not sent and not refused:
             continue
         answered = [row for row in sent if row.get("peer")]

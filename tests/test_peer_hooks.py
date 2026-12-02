@@ -1226,3 +1226,13 @@ def test_a_first_edit_no_peer_answered_is_logged_once(repo, tmp_path, monkeypatc
                               str(repo))
     rows = logged(tmp_path)
     assert len(rows) == 1 and rows[0]["mode"] == "first-edit" and "skip" not in rows[0] and rows[0]["peer"] is None
+
+
+def test_only_first_edit_refusals_are_reported_as_refused(repo, tmp_path, monkeypatch, capsys):
+    fake_peers(monkeypatch, {"codex": APPROVE})
+    transcript = claude_transcript(tmp_path / "t.jsonl", "Thanks", "You're welcome.")
+    run_stop(monkeypatch, capsys, "claude", {"cwd": str(tmp_path), "session_id": "s",
+                                             "transcript_path": str(transcript)})
+    assert logged(tmp_path)[-1]["skip"] == "answer too short to review"
+    text = peer.report(1)
+    assert "refused before review" not in text and "Not sent: answer too short to review 1." in text
