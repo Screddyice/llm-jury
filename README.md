@@ -1142,9 +1142,9 @@ cross-lineage shape. Agent instructions live in `CLAUDE.md`.
 
 ## CI
 
-Pull requests and pushes run on Crow CI, a Woodpecker-based server on Shawn's Mac. `.woodpecker.yaml` runs the offline test suite on Python 3.9, 3.11 and 3.12 (as a non-root user, since llmjury refuses to run as root), then builds the wheel outside the workspace, installs it in a fresh virtualenv and checks `llmjury --version`. A green `ci/crow/...` status on the pull request's head commit is the merge check.
+Pull requests and pushes to `main` run on Crow CI, a Woodpecker-based server on the src box (https://ci.os.shawn-reddy.com). `.woodpecker.yaml` runs the offline test suite on Python 3.9, 3.11 and 3.12 (as a non-root user, since llmjury refuses to run as root), then builds the wheel outside the workspace, installs it in a fresh virtualenv and checks `llmjury --version`. A green `ci/crow/...` status on the pull request's head commit is the merge check.
 
-GitHub Actions runs the same tests and build independently in `.github/workflows/test.yml`, as it always has.
+GitHub Actions no longer runs on pushes or pull requests, so each commit is built once. `.github/workflows/test.yml` holds the same tests and build and starts only by hand (`gh workflow run tests`), for when Crow is down.
 
 ## CI on Crow: one build per commit (2026-12-02)
 
