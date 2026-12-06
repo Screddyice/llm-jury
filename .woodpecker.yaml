@@ -37,4 +37,7 @@ steps:
       - /tmp/v/bin/pip install -q /tmp/dist/*.whl
       - /tmp/v/bin/llmjury --version
 when:
-  event: [push, pull_request, manual]
+  - event: pull_request
+  - event: push
+    branch: ${CI_REPO_DEFAULT_BRANCH}
+  - event: manual
