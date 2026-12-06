@@ -483,6 +483,8 @@ use → peer list) and `models` (peer → use → model, or a per-author dict wi
   outside the owners, a credential in the edit) adds one `first-edit` row to the outcome log,
   and the report counts it as refused. Ordinary skipped turns
   (a short answer, no request found) appear under "Not sent", never as refused. Its marker stays, so the session does not retry.
+- Cursor also runs Claude Code's hooks, so `after-edit-claude` skips any event that carries
+  `cursor_version`. Cursor's own `after-edit-cursor` hook reviews that edit once.
 - Every peer answer is advisory. A missing CLI, a timeout or an error lets the turn
   continue. `LLMJURY_CROSS_REVIEW=off` pauses all of it.
 - A peer's review is read even when it wraps the JSON in a sentence or a code fence.
