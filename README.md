@@ -339,38 +339,58 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
 ```json
 {
   "owners": ["your-github-user", "your-org"],
+  "hosts": ["your-deploy-server"],
   "claudeConfigDir": "~/path/to/claude/profile",
   "cursorSecondary": {"instance": "t3-instance-id", "project": "~/path/to/project"},
-  "chatReview": {"minAnswerChars": 200}
+  "chatReview": {"minAnswerChars": 200},
+  "reviewRounds": 3,
+  "jevRouting": true,
+  "jevConfidence": 0.8
 }
 ```
 
 - `owners` lists the GitHub owners whose checkouts may be sent to the other agent. With
   no file, or an empty list, the hooks review nothing.
+- `hosts` is optional. It lists your own SSH servers by the name git uses for them, so a
+  deploy remote such as `your-deploy-server:/opt/git/app.git` stops counting as someone
+  else's.
 - `chatReview` is optional. `false` turns off end-of-turn review of chats; `minAnswerChars`
   sets the shortest answer worth reviewing (200 when unset).
-
-A chat review used to send the reviewer only the person's last message and the agent's
-final answer. Any answer that leaned on an earlier turn or on a command the agent had just
-run then came back flagged as unsupported. The reviewer now also gets:
-
-- the earlier conversation, newest kept, up to about 12,000 characters, with injected
-  reminders and context left out;
-- every tool call and result between the last request and the answer (Claude Code
-  `tool_use`/`tool_result`, Codex `function_call`/`function_call_output`), each cut to
-  1,500 characters and about 10,000 in all, plus any notes the agent wrote mid-turn;
-- the person's own text when it shares a message with `<system-reminder>` blocks or arrives as
-  Claude Code desktop's `<pasted_content>`. Before, a message that began with a tag was
-  skipped whole, so a pasted request disappeared along with the reminders around it.
-
-The reviewer is told to accept a claim the shown context backs, and not to flag a claim
-only because its basis was cut from what it sees. The hook still skips the review when
-anything it would send matches a secret pattern, and the tool output it sends now counts
-toward that check.
+- `reviewRounds` is optional: how many fix passes a review may ask for in one turn (1 to 10,
+  3 when unset).
+- `jevRouting` is optional: `false` stops JEV from choosing which turns get reviewed and by
+  whom.
+- `jevConfidence` is optional: the least JEV confidence the hook acts on, from 0.5 to 0.99
+  (0.80 when unset). Lower skips more turns; higher reviews more.
 - `claudeConfigDir` is optional. It picks the Claude profile the reviewer runs under;
   without it the reviewer uses the caller's own profile.
 - `cursorSecondary` is optional: an alternate Cursor login used through T3 when the
   primary is unavailable.
+
+For a chat review the peer gets the person's last request, the agent's final answer, and:
+
+- the earlier conversation, newest kept, up to about 20,000 characters, with injected
+  reminders and context left out;
+- everything the agent did between that request and the answer, in order: each tool call
+  and result (Claude Code `tool_use`/`tool_result`, Codex
+  `function_call`/`function_call_output`) and each note the agent wrote to the person
+  along the way, about 40,000 characters in all;
+- the person's own text when it shares a message with `<system-reminder>` blocks or arrives as
+  Claude Code desktop's `<pasted_content>`.
+
+The hook cuts a long turn down before it drops anything. Each call or result keeps its
+start and its end, first at 6,000 characters, then at 3,000, 1,500, 700, 300 and 150, until
+the turn fits. The oldest items go only when the shortest cut is still too long, and a line
+in square brackets tells the reviewer how many are missing. The instructions tell the
+reviewer not to call a claim unsupported where something was shortened or left out. The
+hook skips the review when anything it would send matches a secret pattern.
+
+Those limits come from an audit of 315 chat reviews in November 2026. Under the earlier
+limits of 10,000 characters and 1,500 per item, whole tool calls were missing from 122 of
+the 271 turns that used tools, and the notes an agent wrote mid-turn never reached the
+reviewer in 212 turns. Reviewers flagged 90% of the turns that had lost tool calls and 55%
+of the turns with no tools. Authors rejected about half of all chat findings, most often
+because the reviewer could not see the evidence.
 
 | What | Claude Code side | Cursor side |
 |---|---|---|
@@ -400,41 +420,149 @@ any file there that is not executable.
 
 | Author | Review chain | Question chain |
 |---|---|---|
-| Claude | Codex → Cursor → Grok | Codex → Grok → Cursor |
-| Cursor | Claude → Codex | Claude → Codex |
-| Codex | Claude → Cursor | Claude → Cursor |
-| Grok | Claude → Codex | Claude → Codex |
+| Claude | Codex → Cursor → Devin → Grok | Codex → Grok → Cursor → Devin |
+| Cursor | Claude → Codex → Devin | Claude → Codex → Devin |
+| Codex | Claude → Cursor → Devin | Claude → Cursor → Devin |
+| Grok | Claude → Codex → Devin | Claude → Codex → Devin |
 
-Cursor defaults to `composer-2.5` and Grok to `grok-4.7`, because Cursor plans without
+No author ever reviews its own work: an author is dropped from its own chain, even when the
+config file lists it.
+
+Devin answers through the Devin CLI that Screddy's IDE installs when you add Devin as a
+provider there (the newest `~/.screddys-ide/tools/devin/<version>/<platform>/bin/devin`).
+Without that, the hook uses a `devin` on `PATH` or in `~/.local/bin`. It runs Devin in print
+mode in an empty scratch folder with `--permission-mode auto` (only read-only tools are
+approved) and `--sandbox`, and defaults to Devin's own `swe-2-flash-medium` model, so a
+Claude author is never checked by a Claude model through Devin. Sign in once in the IDE or
+with `devin auth login`. Devin's very first run on a machine may add a PATH block to
+`~/.zshrc`; later runs leave it alone. In live testing a review took about 8 seconds.
+
+Cursor defaults to `composer-2.5`, Grok to `grok-4.7` and Devin to `swe-2-flash-medium`, because Cursor plans without
 extra credits include only Composer and Grok models. Codex and Claude use their CLI's
 default model. Override either table in the config file below with `chains` (author →
 use → peer list) and `models` (peer → use → model, or a per-author dict with a
 `default` entry), for example `"models": {"cursor": {"review": {"codex": "claude-opus-5-thinking-high", "default": "gpt-5.6-sol-high"}}}`.
 
-- End-of-turn reviews and `consult_peer` work in any folder, not only repositories: a
-  scratch chat, a plain folder, a new repo with no remote yet, or a Cursor chat with no
-  workspace. They stay off inside any checkout with a remote outside `owners` (client and
-  RS21 repositories). Every checkout that encloses the folder counts, so a repo nested in a
-  client repo, or a submodule of one, stays off too, as does a checkout git refuses to read.
-- When a turn changed code in a checkout whose remotes are all in `owners`, the peer
-  reviews the diff. Otherwise it reviews the chat: your last request and the agent's final
-  answer, read from the agent's transcript (Claude Code, Codex and Cursor formats). Answers
-  shorter than `minAnswerChars`, and turns containing a secret, are skipped. Problems the
-  peer finds come back to the agent as one follow-up, like code findings.
+- End-of-turn reviews and `consult_peer` work in any folder: a repository, a scratch chat,
+  a plain folder, a new repo with no remote yet, or a Cursor chat with no workspace. They
+  stay off inside any checkout with a remote that is not yours (client and RS21
+  repositories). A remote is yours when it is a GitHub repository of an owner in `owners`,
+  a path on an SSH server in `hosts`, or a local folder whose own remotes pass the same
+  test. A fork that keeps someone else's `upstream` stays off until you add that owner.
+  Every checkout that encloses the folder counts, so a repo nested in a client repo, or a
+  submodule of one, stays off too, as does a checkout git refuses to read.
+- When a turn changed code in a checkout whose remotes are all yours, the peer reviews the
+  diff. Otherwise it reviews the chat: your last request and the agent's final answer,
+  read from the agent's transcript (Claude Code, Codex, Cursor and Grok formats; Grok's
+  injected `synthetic_reason` messages and T3's `<t3_code_instructions>` block are left out).
+  For Grok the hook reads the session's `chat_history.jsonl`, whatever file the event names:
+  `events.jsonl` beside it holds only runtime events. Answers shorter
+  than `minAnswerChars`, and turns containing a secret, are skipped. Problems the peer
+  finds come back to the agent as one follow-up, like code findings.
+- A code review covers what the author changed, which is less than what changed in the
+  folder. The hook compares two snapshots of the checkout, so it leaves out two kinds of
+  change. On a session's first review it leaves out files last written before the session
+  began. Later it leaves out files that changed only because `HEAD` moved: a merge, pull,
+  rebase or branch switch that brought in commits older than the last review. A file the
+  author also edited, committed or resolved a conflict in stays in, and submodule pointer
+  changes stay out. The author's commits are the ones its own checkout's reflog records
+  (`commit`, `merge`, `rebase (pick)` and the like) since the last review. A teammate's PR
+  that arrives through a fetch and merge counts as someone else's, however recent its
+  commit date. When a session's snapshot has no saved commit, the reflog supplies it. In the November 2026 audit, the author's main objection in 43 of 150
+  code reviews with findings was that the flagged change was not its own. When nothing of
+  the author's is left, the hook reviews the answer instead.
+- A reviewer runs without your own hooks: Codex with `--disable hooks`, Claude with
+  `disableAllHooks`, and Devin with a copy of its settings that has no `hooks` entry. With
+  hooks on, a memory plugin had saved 1,058 review and consultation prompts as though the
+  person had typed them.
 - The first-edit review still needs a checkout whose `origin` owner is in `owners`.
 - The first-edit review runs once per session, for common source files (Python, JS/TS,
   Go, Rust, Swift, Kotlin, Java, Ruby, SQL, CSS/HTML, YAML, Terraform and similar). It
   skips files under dot-folders, credential-looking paths, and edits containing secrets.
-  Session markers live in `~/.llmjury/peer-consult/`.
+  Session markers live in `~/.llmjury/peer-consult/`. A first edit refused before any peer is asked (a folder
+  outside the owners, a credential in the edit) adds one `first-edit` row to the outcome log,
+  and the report counts it as refused. Ordinary skipped turns
+  (a short answer, no request found) appear under "Not sent", never as refused. Its marker stays, so the session does not retry.
 - Cursor also runs Claude Code's hooks, so `after-edit-claude` skips any event that carries
   `cursor_version`. Cursor's own `after-edit-cursor` hook reviews that edit once.
 - Every peer answer is advisory. A missing CLI, a timeout or an error lets the turn
   continue. `LLMJURY_CROSS_REVIEW=off` pauses all of it.
+- A peer's review is read even when it wraps the JSON in a sentence or a code fence.
 - Consultations and first-edit reviews ask the peer a second time when its first reply
   can't be used. In live testing, about one Cursor reply in five came back in a shape
   that failed validation; a single retry clears most of these.
 - Cursor's command-line agent (`cursor-agent -p`) runs `postToolUse` hooks but not
   `stop` hooks, so the end-of-turn Claude review needs Cursor's editor agent.
+
+#### Review rounds: from findings to a finished result
+
+A review that finds problems blocks the stop, and the agent gets the findings as its next
+prompt. The prompt tells it to work through them without stopping to ask the person: fix
+what is right, recheck with tools, finish what the request still needs, and end with a
+complete final answer. It may ask only for a decision outside the request, such as spending,
+deleting data, deploying, merging or a product choice, and only after doing everything else.
+
+When that fix pass stops, the reviewer checks it again, up to `reviewRounds` fix passes per
+turn (3 when unset). Each later round shows the reviewer the findings already raised, and
+the hook drops any finding that repeats an earlier one, so the author and the reviewer
+cannot argue in circles. A new request from the person starts the count again. After the
+last round, Claude Code shows `Peer review: stopped after N rounds of fixes this turn.`
+
+The count uses the host's own signal (`stop_hook_active`, Cursor's `loop_count`). For a host
+that sends none, a stop with the same request as the last blocked round counts as the same
+turn. The installer sets Cursor's `loop_limit` to 3 to match. A review stops asking further
+peers after 240 seconds, so a slow chain does not hold the turn.
+
+Before this, the hook reviewed once per turn and never checked the fix. In the November 2026
+audit, 59 of 384 fix passes ended by asking the person a question instead of finishing, and
+the old prompt asked for "a short follow-up", which drew text-only concessions.
+
+#### Which turns get reviewed, and by whom (JEV routing)
+
+Before a review, the hook asks JEV (`~/.local/bin/jev-mcp`) two questions about the turn:
+does it need a review at all, and which available reviewer suits it best. The hook sends JEV
+a short summary: the request and answer, or the changed files and the start of the patch.
+A turn is skipped only when JEV is confident (confidence of at least 0.80 and a lead of at
+least 0.20) that nothing in it can be wrong in a way that matters, such as small talk, a
+question back to the person, or a change only to comments. JEV's pick goes first in the
+chain and the rest stay as the fallback. When JEV is missing, slow or unsure, the hook
+reviews in the default order. A fix pass is never skipped and goes back to the reviewer
+that asked for it. In testing, a decision took about 1 second and cost about $0.00003.
+Set `"jevRouting": false` to turn routing off. `jevConfidence` (0.5 to 0.99, 0.80 when unset) sets the
+confidence JEV needs before the hook acts on its answer, for skips and reviewer picks alike.
+The 0.20 lead still applies.
+
+A reviewer that answers with a lasting failure is left alone for a while instead of being
+asked every turn: an hour after a usage limit, six hours after a missing login.
+
+Reviews show up only in the thread being reviewed. Claude, Codex and Cursor reviewers run
+without saving a session. Devin's CLI saves every run, so the hook deletes each Devin review
+session as soon as it has read the reply. Those sessions had been showing up beside real
+work as separate threads.
+
+#### Checking whether the reviews help
+
+Every review, consultation, first-edit review and skipped turn adds one line to
+`~/.llmjury/review-hook/outcomes.jsonl`: the time, the agent, the session, the folder, what
+was reviewed (`diff`, `chat`, `first-edit` or `consult`), each peer tried with its result
+and the reason it could not answer, who answered, the verdict, the number of findings,
+whether the turn was blocked, and how long it took. A skipped turn records why. The log
+holds no conversation text and no findings. It rolls over to `outcomes.jsonl.1` at 5 MB.
+`LLMJURY_REVIEW_LOG` names another file, or `off` for none.
+
+```bash
+python ~/.local/lib/llmjury/provider_review_hook.py report      # last 7 days
+python ~/.local/lib/llmjury/provider_review_hook.py report 30
+```
+
+The report counts the turns sent and not sent, the findings and approvals for each kind of
+review, who answered, and how often each peer was out and why.
+
+In Claude Code the hook also tells you when a reviewer is out for a reason that lasts (a
+spent usage limit or a missing login), or when no reviewer answered at all. The line reads
+like `Stop says: Peer review: Codex is out (usage limit, resets Jan 5th, 2027 9:00 AM).
+Cursor reviewed this turn instead.` It appears at most once per cause in 12 hours, and only
+on a turn the review did not block.
 
 ### Codex cloud tasks asking Cursor
 
