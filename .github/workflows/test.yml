@@ -1,9 +1,10 @@
 name: tests
 
+# Crow CI (.woodpecker.yaml) runs these checks on every pull request and on pushes to
+# main. This copy starts only by hand, as a fallback for when Crow is down, so a
+# commit is never built twice.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
