@@ -20,6 +20,7 @@ from . import spend
 
 from .cache import Cache
 from .cliproc import run_cli
+from .subscription_auth import claude_blocked, claude_child_env, invoke_codex
 
 _RETRYABLE = (408, 429, 500, 502, 503, 520, 524)
 _HTTP_MSG = {401: "invalid API key", 402: "insufficient credits", 403: "forbidden"}
@@ -224,7 +225,7 @@ class CodexBackend(Backend):
             if self.reasoning_effort:
                 cmd.extend(["-c", f'model_reasoning_effort="{self.reasoning_effort}"'])
             cmd.append(prompt)
-            outcome = run_cli(self.runner, cmd, self.timeout)
+            outcome = invoke_codex(self.runner, cmd, self.timeout)
             if outcome.timed_out:
                 sys.stderr.write(
                     f"[llmjury] codex {model or '(configured default)'} timed out "
@@ -297,8 +298,11 @@ class ClaudeBackend(Backend):
                 cmd.extend(["--model", model])
             cmd.append(prompt)
 
-            child_env = os.environ.copy()
-            child_env.pop("CLAUDECODE", None)
+            blocked = claude_blocked(cmd)
+            if blocked is not None:
+                sys.stderr.write(f"[llmjury] claude: {blocked.stderr}\n")
+                return ""
+            child_env = claude_child_env()
             if self._default_login:
                 child_env.pop("CLAUDE_CONFIG_DIR", None)
 

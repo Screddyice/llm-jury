@@ -603,6 +603,16 @@ environments for repositories whose code may go to Cursor.
 Use `--scope project` to install the Claude skill in only the current repository, or
 `--force` to replace a locally modified installed copy. Both installers are idempotent.
 
+### Cursor cloud agents asking Claude and Codex
+
+`deploy/cursor-cloud/` is the same peer consultation for a Cursor cloud agent:
+Claude via `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`) and Codex via
+`CODEX_AUTH_JSON` (a copy of `~/.codex/auth.json`). No API keys. The steps,
+dashboard MCP command, and smoke test are in
+[deploy/cursor-cloud/README.md](deploy/cursor-cloud/README.md). The Mac
+installer is separate and still writes `~/.cursor`, `~/.claude`, and
+`~/.codex`.
+
 ## Codex Fusion
 
 ### Choosing a pathway and prioritizing scarce local capacity

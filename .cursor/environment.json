@@ -1,0 +1,6 @@
+{
+  "name": "llm-jury",
+  "user": "ubuntu",
+  "install": "[ ! -d /agent/repos/llm-jury ] || cd /agent/repos/llm-jury || exit $?; bash deploy/cursor-cloud/install.sh",
+  "start": "[ ! -d /agent/repos/llm-jury ] || cd /agent/repos/llm-jury || exit $?; bash deploy/cursor-cloud/start.sh"
+}

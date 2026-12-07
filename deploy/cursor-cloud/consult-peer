@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# stdio MCP server for Cursor cloud. Dashboard command:
+#   /usr/local/bin/llmjury-consult-peer
+# with no arguments. The server inherits CLAUDE_CODE_OAUTH_TOKEN.
+set -euo pipefail
+script="${HOME}/.local/lib/llmjury/peer_consult_mcp.py"
+if [ ! -f "$script" ]; then
+  echo "llmjury consult_peer: ${script} is not installed. The cloud install script copies it." >&2
+  exit 1
+fi
+exec python3 "$script" serve cursor

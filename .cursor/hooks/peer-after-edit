@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# First-edit peer review for Cursor cloud agents.
+# Cloud agents load this file and do not load ~/.cursor/hooks.json.
+# The Mac installer already registers the same scripts there. When that file
+# has them, exit so a local session is not reviewed twice.
+set -u
+consume() { cat >/dev/null || true; }
+user_hooks="${HOME}/.cursor/hooks.json"
+if [ -f "$user_hooks" ] && grep -q 'peer_consult_mcp.py' "$user_hooks" && grep -q 'provider_review_hook.py' "$user_hooks"; then
+  consume
+  exit 0
+fi
+script="${HOME}/.local/lib/llmjury/peer_consult_mcp.py"
+if [ ! -f "$script" ]; then
+  echo "llmjury peer hook: ${script} is not installed; skipping." >&2
+  consume
+  exit 0
+fi
+if ! python3 -c 'import llmjury' >/dev/null 2>&1; then
+  echo "llmjury peer hook: llm-jury-verify is not installed for python3; skipping." >&2
+  consume
+  exit 0
+fi
+exec python3 "$script" after-edit-cursor
