@@ -343,6 +343,7 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   "claudeConfigDir": "~/path/to/claude/profile",
   "cursorSecondary": {"instance": "t3-instance-id", "project": "~/path/to/project"},
   "chatReview": {"minAnswerChars": 200},
+  "reviewWhen": "push",
   "reviewRounds": 3,
   "jevRouting": true,
   "jevConfidence": 0.8
@@ -356,6 +357,12 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
   else's.
 - `chatReview` is optional. `false` turns off end-of-turn review of chats; `minAnswerChars`
   sets the shortest answer worth reviewing (200 when unset).
+- `reviewWhen` is optional. `"push"` holds code review until the session has pushed. When a
+  turn ends, the hook reviews the commits pushed to the current branch's upstream since the
+  last review, once per pushed head, and sends findings back so the agent fixes them and
+  pushes again. Unpushed work is not reviewed, and commits that arrive by fetch or pull are
+  skipped. An answer review becomes a note to the person that does not hold the turn, and
+  the first-edit review is off. Unset or `"turn"` keeps the review at the end of every turn.
 - `reviewRounds` is optional: how many fix passes a review may ask for in one turn (1 to 10,
   3 when unset).
 - `jevRouting` is optional: `false` stops JEV from choosing which turns get reviewed and by

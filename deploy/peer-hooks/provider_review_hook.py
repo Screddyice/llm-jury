@@ -85,6 +85,14 @@ Fix each finding that is right and rerun the checks that cover it. If a finding 
 in one line and leave that code alone. Then finish whatever the original request still needs and
 end with your final answer: what the change does now and what you ran to verify it.
 """ + FINISH_RULES
+PUSH_FIX_REASON = """{reviewer} reviewed the commits you pushed and requested fixes:
+
+{findings}
+
+Fix each finding that is right, rerun the checks that cover it and push the fix. If a finding is
+wrong, say why in one line and leave that code alone. Then finish whatever the original request
+still needs and end with your final answer: what the change does now and what you ran to verify it.
+""" + FINISH_RULES
 CHAT_FIX_REASON = """{reviewer} reviewed your last answer and found problems:
 
 {findings}
@@ -219,6 +227,8 @@ def load_config():
     client's (none when unset).
     `claudeConfigDir`: Claude profile the reviewer runs under (the caller's own when unset).
     `cursorSecondary`: optional alternate Cursor login through T3.
+    `reviewWhen`: "push" reviews code only after the session pushes it, turns an answer review
+    into a note that does not hold the turn, and drops the first-edit review ("turn" when unset).
     `chatReview`: false turns off end-of-turn review of chats; `{"minAnswerChars": n}` sets
     the shortest answer worth reviewing (200 when unset).
     """
@@ -552,6 +562,11 @@ def chat_settings():
         return None
     minimum = value.get("minAnswerChars") if isinstance(value, dict) else None
     return minimum if isinstance(minimum, int) and minimum >= 0 else CHAT_MIN_ANSWER
+
+
+def review_when():
+    """"push": code is reviewed once the session has pushed it. "turn": at the end of every turn."""
+    return "push" if load_config().get("reviewWhen") == "push" else "turn"
 
 
 def review_rounds():
@@ -1313,6 +1328,76 @@ def notice(host, now=None):
     return f"Peer review: {names}. {ending}"
 
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _git_line(cwd, *args):
+    """The first line git prints, or "" when the command fails."""
+    output = run(["/usr/bin/git", "-C", cwd, *args], cwd=cwd, timeout=7)
+    if output is None or output.returncode != 0:
+        return ""
+    return output.stdout.strip().split("\n")[0]
+
+
+def pushed_range(cwd, reviewed, since):
+    """(before, after) for commits this session pushed to the branch's upstream and no review
+    has seen, or None. A push is read from the upstream ref's own log, so commits that arrive
+    by fetch or pull, and pushes from before the session, are not the session's."""
+    upstream = _git_line(cwd, "rev-parse", "--symbolic-full-name", "@{u}")
+    if not upstream.startswith("refs/remotes/"):
+        return None
+    entry = _git_line(cwd, "reflog", "show", "-1", "--date=unix", "--format=%gd%x09%H%x09%gs", upstream)
+    stamp, _, rest = entry.partition("\t")
+    after, _, how = rest.partition("\t")
+    moment = re.search(r"@\{(\d+)\}$", stamp)
+    if not moment or not how.startswith("update by push") or after == reviewed:
+        return None
+    if int(moment.group(1)) < since:
+        return None
+    if reviewed:
+        kept = run(["/usr/bin/git", "-C", cwd, "merge-base", "--is-ancestor", reviewed, after], cwd=cwd, timeout=7)
+        if kept is not None and kept.returncode == 0:
+            return reviewed, after
+    # A first push, or one that rewrote the branch: the commits no other remote branch holds.
+    first = _git_line(cwd, "rev-list", "--reverse", after, "--not",
+                      "--exclude=" + upstream[len("refs/remotes/"):], "--remotes")
+    if not first:
+        return None
+    return _git_line(cwd, "rev-parse", "--verify", "--quiet", first + "^") or EMPTY_TREE, after
+
+
+def review_push(host, session, cwd, transcript):
+    """Review what the session pushed since the last review: a block payload when the reviewer
+    asks for fixes, else None. Each pushed head is reviewed once."""
+    path = state_dir() / "pushes" / (hashlib.sha256(f"{host}\0{session}\0{cwd}".encode()).hexdigest()[:24] + ".json")
+    state = load_rounds(path)
+    since = (session_started(transcript) if transcript else None) or state.setdefault("started", time.time())
+    span = pushed_range(cwd, state.get("reviewed"), since)
+    if span is None:
+        save_rounds(path, state)
+        return None
+    RUN.update(mode="push", head=span[1][:12])
+    diff = safe_diff(cwd, *span)
+    if not diff.strip():
+        record(skip="nothing in the push to review")
+        save_rounds(path, {**state, "reviewed": span[1]})
+        return None
+    if len(diff) > review_hook.MAX_REVIEW_DIFF:
+        diff = diff[:review_hook.MAX_REVIEW_DIFF] + "\n[diff truncated; read the files directly]"
+    os.environ[review_hook.NESTED_ENV] = "1"
+    reviewer = PeerChain(host)
+    task = (f"Review the commits that {PEER_NAMES[host]} pushed in this repository. The diff is everything "
+            "pushed since the last review in this session.")
+    result = reviewer.review(task, diff, cwd)
+    if result.verdict == "error":
+        save_rounds(path, state)
+        return None
+    save_rounds(path, {**state, "reviewed": span[1]})
+    if result.verdict != "changes_requested" or not result.findings:
+        return None
+    return {"decision": "block", "reason": (reviewer.name, LAST["findings"], PUSH_FIX_REASON)}
+
+
 class PeerChain:
     """Ask the author's peers in order and return the first usable review."""
 
@@ -1412,7 +1497,11 @@ def main(host):
         return
     RUN.update(round=ROUND["round"] + 1, budget=REVIEW_BUDGET_SECS)
     payload, reviewed = None, False
-    if cwd and event.get("session_id") and repo_allowed(cwd):
+    after_push = review_when() == "push"
+    if after_push and cwd and event.get("session_id") and repo_allowed(cwd):
+        payload = review_push(host, event["session_id"], cwd, transcript)
+        reviewed = RUN.get("mode") == "push"
+    elif not after_push and cwd and event.get("session_id") and repo_allowed(cwd):
         event["session_id"] = f"{host}-peer:{event['session_id']}"
         state = review_hook._state_path(event["session_id"], cwd)
         baseline = read_baseline(state)
@@ -1429,6 +1518,13 @@ def main(host):
         # No code of the author's changed this turn (or no repo at all): review the answer itself.
         RUN.update(mode="chat")
         payload = review_chat(host, transcript, answer)
+        if payload and after_push:
+            # Nothing was pushed, so the turn is not held: the person gets the findings as a note.
+            name, findings, _template = payload["reason"]
+            save_rounds(rounds_file, dict(ROUND))
+            print(json.dumps({"systemMessage": f"Peer note from {name} on the last answer:\n"
+                              + "\n".join(f"- {item[:600]}" for item in findings[:6])}))
+            return
     if payload:
         name, findings, template = payload["reason"]
         ROUND["round"] += 1

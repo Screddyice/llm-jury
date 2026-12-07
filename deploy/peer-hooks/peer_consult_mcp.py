@@ -215,6 +215,8 @@ def review_first_edit(host, event, cwd):
 def after_edit(host):
     if os.environ.get(peer.review_hook.NESTED_ENV) or os.environ.get("LLMJURY_CROSS_REVIEW") == "off":
         return
+    if peer.review_when() == "push":
+        return  # review waits for the push
     event = json.load(sys.stdin)
     # The native Cursor hook already reviews this edit.
     if host == "claude" and event.get("cursor_version"):
