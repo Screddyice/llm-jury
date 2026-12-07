@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Cursor cloud agents can consult Claude and Codex on subscription logins.**
+  `.cursor/environment.json` installs both CLIs and the peer scripts.
+  `CLAUDE_CODE_OAUTH_TOKEN` and `CODEX_AUTH_JSON` are dashboard secrets; cloud
+  runs do not forward `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Project hooks in
+  `.cursor/hooks.json` no-op when the Mac installer already registered the same
+  scripts. The Mac installer itself is unchanged. See `deploy/cursor-cloud/README.md`.
+
 - **Keep the Claude rescue working in Claude desktop sessions.** The desktop app points
   `CLAUDE_CONFIG_DIR` at a directory with no login, so the nested `claude` printed
   "Not logged in" on stdout, exited 1, and the run ended unverified with no reason shown.

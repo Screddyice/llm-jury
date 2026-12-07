@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "hooks": {
+    "postToolUse": [
+      {
+        "command": ".cursor/hooks/peer-after-edit",
+        "timeout": 300,
+        "matcher": "Write|Edit|StrReplace|ApplyPatch"
+      }
+    ],
+    "stop": [
+      {
+        "command": ".cursor/hooks/peer-stop",
+        "timeout": 600,
+        "loop_limit": 3
+      }
+    ]
+  }
+}

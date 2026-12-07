@@ -19,7 +19,8 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .cliproc import run_cli
+from .cliproc import CliRunOutcome, run_cli
+from .subscription_auth import claude_blocked, claude_child_env, invoke_codex
 
 
 HANDOFF_SCHEMA = {
@@ -275,7 +276,7 @@ class CodexDelegator:
                 cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
             cmd.append(prompt)
 
-            outcome = run_cli(self.runner, cmd, self.timeout)
+            outcome = invoke_codex(self.runner, cmd, self.timeout)
             payload = None
             if outcome.completed is not None:
                 try:
@@ -362,7 +363,12 @@ class ClaudeDelegator:
         cmd.append(prompt)
 
         # Claude Code refuses to start nested while CLAUDECODE is set.
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        # On a cloud agent, refuse to start at all without the subscription token
+        # and never forward an API key, which would outrank that token.
+        blocked = claude_blocked(cmd)
+        if blocked is not None:
+            return CliRunOutcome(completed=blocked), None
+        env = claude_child_env()
         outcome = run_cli(lambda c, **kw: self.runner(c, env=env, **kw), cmd,
                           self.timeout, cwd=str(workspace))
         payload = None

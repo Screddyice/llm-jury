@@ -95,3 +95,9 @@ is available. It reports that the sandbox was disabled, not that Docker is down 
   frontiers. Do not turn this terminal refusal into a cloud fallback.
 - The verifier, not the provider, decides which candidate is accepted.
 - Never expose auth files, API keys, or the parent process environment to generated code.
+- Cursor cloud peers use subscription logins only. `CLAUDE_CODE_OAUTH_TOKEN`
+  (from `claude setup-token`) and `CODEX_AUTH_JSON` (the contents of
+  `~/.codex/auth.json`) are dashboard secrets. Do not set `ANTHROPIC_API_KEY`
+  or `OPENAI_API_KEY` on that path. Setup is `deploy/cursor-cloud/README.md`.
+  `deploy/peer-hooks/install.py` still owns the Mac `~/.cursor`, `~/.claude`,
+  and `~/.codex` registrations; do not change those from the cloud setup.

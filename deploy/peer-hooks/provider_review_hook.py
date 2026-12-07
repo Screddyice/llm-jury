@@ -922,6 +922,25 @@ def cursor_secondary(prompt):
     return result_from_process(run(cmd, cwd=project, text=prompt), "reply")
 
 
+def _emit_subscription_failure(result):
+    """Print the cloud reseed or token instruction. review_dict keeps a short reason."""
+    if result is None:
+        return
+    text = "\n".join(result.findings)
+    if "CLAUDE_CODE_OAUTH_TOKEN" in text or "CODEX_AUTH_JSON" in text:
+        emit(text)
+
+
+def _record_peer_subscription(backend, model, prompt, answer):
+    """A peer that answered was a subscription generation. Logging never breaks a review."""
+    try:
+        from llmjury.spend import record_subscription
+        record_subscription(backend, model or "(configured default)",
+                            prompt=prompt, completion=answer.get("summary") or "")
+    except Exception:
+        pass
+
+
 def review_dict(result):
     """A usable ReviewResult as a plain dict, or None when the peer failed."""
     if result is None or result.verdict not in ("approve", "changes_requested"):
@@ -941,7 +960,12 @@ def ask_claude(instructions, content, scratch, model):
         return subprocess.run(command, **kwargs)
 
     agent = ClaudeDelegator(executable=str(CLAUDE), timeout=65, runner=isolated_runner)
-    return review_dict(agent.review(instructions, content, scratch, model=model, effort="low"))
+    reviewed = agent.review(instructions, content, scratch, model=model, effort="low")
+    _emit_subscription_failure(reviewed)
+    parsed = review_dict(reviewed)
+    if parsed:
+        _record_peer_subscription("claude", model, instructions + content, parsed)
+    return parsed
 
 
 def codex_path():
@@ -965,7 +989,12 @@ def ask_codex(instructions, content, scratch, model):
         return subprocess.run(command, **kwargs)
 
     agent = CodexDelegator(executable=executable, timeout=150, runner=scratch_runner)
-    return review_dict(agent.review(instructions, content, scratch, model=model, effort="low"))
+    reviewed = agent.review(instructions, content, scratch, model=model, effort="low")
+    _emit_subscription_failure(reviewed)
+    parsed = review_dict(reviewed)
+    if parsed:
+        _record_peer_subscription("codex", model, instructions + content, parsed)
+    return parsed
 
 
 def ask_grok(prompt, scratch, model):

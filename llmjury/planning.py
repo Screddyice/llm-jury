@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .cliproc import run_cli
+from .subscription_auth import claude_auth_error, claude_child_env
 
 
 PLAN_SCHEMA = {
@@ -123,7 +124,13 @@ class ClaudePlanner:
         if model:
             cmd.extend(["--model", model])
         cmd.append(PLAN_PROMPT.format(task=task.strip()))
-        outcome = run_cli(self.runner, cmd, self.timeout, cwd=str(workspace))
+        missing = claude_auth_error()
+        if missing:
+            return PlanResult("blocked", "Claude subscription login is missing.", [], [],
+                              [missing], 1)
+        env = claude_child_env()
+        outcome = run_cli(lambda c, **kw: self.runner(c, env=env, **kw), cmd,
+                          self.timeout, cwd=str(workspace))
         if outcome.timed_out:
             return PlanResult("blocked", f"Claude timed out after {self.timeout}s", [], [],
                               ["The planning call exceeded its timeout."], 124)
