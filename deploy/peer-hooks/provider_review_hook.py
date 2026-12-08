@@ -96,6 +96,7 @@ in full and corrected, so the person can read it on its own without the earlier 
 """ + FINISH_RULES
 JEV_COMMAND = Path(".local/bin/jev-mcp")  # under the home folder
 # What each reviewer is good at, for JEV's live choice of who reviews a turn.
+# Wording comes from the November 2026 outcome audit: which findings authors accepted.
 PEER_STRENGTHS = {
     "codex": "Code changes: logic errors, edge cases, missing tests and security problems in a patch. "
              "Authors accepted most of its code findings in past reviews.",
@@ -105,6 +106,19 @@ PEER_STRENGTHS = {
               "with many tool calls, authors rejected about half of its findings for missing context.",
     "devin": "Large multi-file engineering changes, refactors, and build or dependency work.",
     "grok": "General answers that depend on current public facts.",
+}
+# What each peer is good at when the author asks for a second opinion mid-task.
+# Same outcome evidence as PEER_STRENGTHS, phrased for advice rather than finding regressions.
+CONSULT_STRENGTHS = {
+    "codex": "A concrete second opinion on code: logic, edge cases, missing tests and security. "
+             "Authors accepted most of its code findings in past reviews.",
+    "claude": "Whether a plan or claim matches the evidence, parts of the request it missed, and "
+              "operational or configuration choices; strong on code questions too.",
+    "cursor": "A fast second opinion on a small, self-contained snippet or a short question. "
+              "Weaker when the context is long or spans many tool calls; authors then rejected "
+              "about half of its findings for missing context.",
+    "devin": "Advice on large multi-file engineering changes, refactors, and build or dependency work.",
+    "grok": "Questions that depend on current public facts.",
 }
 NEED_CRITERIA = {
     "review": "The work could be wrong in a way that matters: it changes code or configuration that "
@@ -1209,29 +1223,38 @@ def routing_on():
     return load_config().get("jevRouting", True) is not False
 
 
-def route(author, peers, summary, may_skip):
+def route(author, peers, summary, may_skip, use="review"):
     """(skip, peers in the order to ask) from one live JEV decision.
 
-    JEV judges whether this turn needs a review at all and which available reviewer suits it.
-    Anything short of a confident answer keeps the default: review, in chain order."""
+    For a review, JEV judges whether this turn needs one at all and which available reviewer
+    suits it. For a consult, it only picks which peer gives the most useful second opinion; a
+    consult is never skipped. Anything short of a confident answer keeps the default: ask, in
+    chain order."""
     if not routing_on() or not summary or SECRET_MARKER.search(summary):
         return False, peers
+    consult = use == "consult"
+    may_skip = may_skip and not consult
+    pick = "consultant" if consult else "reviewer"
     questions = {}
     if may_skip:
         questions["review_needed"] = {
             "type": "choice", "criteria": NEED_CRITERIA,
             "instructions": "Does this AI agent's work need a second AI model to check it before the turn ends?"}
     if len(peers) > 1:
-        criteria = {peer: PEER_STRENGTHS.get(peer, PEER_NAMES[peer]) for peer in peers}
+        strengths = CONSULT_STRENGTHS if consult else PEER_STRENGTHS
+        criteria = {peer: strengths.get(peer, PEER_NAMES[peer]) for peer in peers}
         criteria["needs_review"] = "The text does not show enough to choose."
-        questions["reviewer"] = {
-            "type": "choice", "criteria": criteria,
-            "instructions": f"Which reviewer is best placed to find real problems in this work by {PEER_NAMES[author]}?"}
+        if consult:
+            instructions = (f"{PEER_NAMES[author]} is asking a peer for a second opinion. Which peer "
+                            "is best placed to give a useful one on this question?")
+        else:
+            instructions = f"Which reviewer is best placed to find real problems in this work by {PEER_NAMES[author]}?"
+        questions[pick] = {"type": "choice", "criteria": criteria, "instructions": instructions}
     if not questions:
         return False, peers
     started = time.time()
     result = jev_decide(summary, questions)
-    decision = {"secs": round(time.time() - started, 1)}
+    decision = {"use": use, "secs": round(time.time() - started, 1)}
     if result is None:
         decision["error"] = "no JEV answer"
         RUN["route"] = decision
@@ -1240,7 +1263,7 @@ def route(author, peers, summary, may_skip):
     decision["cost"] = (result.get("usage") or {}).get("cost")
     decision["threshold"] = jev_confidence()
     skip = may_skip and settled(answers.get("review_needed", {})) == "skip"
-    first = settled(answers.get("reviewer", {})) if "reviewer" in answers else None
+    first = settled(answers.get(pick, {})) if pick in answers else None
     decision.update(skip=skip, first=first if first in peers else None)
     RUN["route"] = decision
     if first in peers:
@@ -1260,13 +1283,16 @@ def ask_chain(author, use, instructions, content, attempts=1, summary=None):
                   for peer in peers if peer in out]
         peers = [peer for peer in peers if peer not in out]
     stop_review = RUN.get("mode") in ("diff", "chat")
-    if use == "review":
+    brief = summary or content[:12000]
+    if use == "consult":
+        _, peers = route(author, peers, brief, may_skip=False, use="consult")
+    elif use == "review":
         again = ROUND.get("peer") if stop_review and ROUND.get("round") else None
         if again in peers:  # a fix pass goes back to the reviewer that asked for it
             peers = [again] + [peer for peer in peers if peer != again]
         else:
-            skip, peers = route(author, peers, summary or content[:12000],
-                                may_skip=stop_review and not ROUND.get("round"))
+            skip, peers = route(author, peers, brief,
+                                may_skip=stop_review and not ROUND.get("round"), use="review")
             if skip:
                 record(skip="JEV judged no review needed")
                 LAST.update(tried=[], peer=None)

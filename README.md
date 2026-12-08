@@ -359,7 +359,7 @@ Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer
 - `reviewRounds` is optional: how many fix passes a review may ask for in one turn (1 to 10,
   3 when unset).
 - `jevRouting` is optional: `false` stops JEV from choosing which turns get reviewed and by
-  whom.
+  whom, and which peer answers a `consult_peer` question.
 - `jevConfidence` is optional: the least JEV confidence the hook acts on, from 0.5 to 0.99
   (0.80 when unset). Lower skips more turns; higher reviews more.
 - `claudeConfigDir` is optional. It picks the Claude profile the reviewer runs under;
@@ -406,7 +406,9 @@ Codex runs a hook only after you trust it in Codex's `/hooks` screen, and again 
 changes.
 
 `consult_peer` answers with the first available peer in the author's question chain,
-retrying each peer once, and its JSON says which peer answered. The older server
+retrying each peer once, and its JSON says which peer answered. When JEV routing is on, JEV
+may move the peer whose strengths best fit the question to the front of that chain; the
+strengths come from the same outcome audit as review routing. The older server
 arguments still work for existing registrations: `peer_consult_mcp.py cursor` serves
 `consult_cursor` for Claude and `peer_consult_mcp.py claude` serves `consult_claude` for
 Cursor, both through the same chains.
@@ -528,7 +530,14 @@ question back to the person, or a change only to comments. JEV's pick goes first
 chain and the rest stay as the fallback. When JEV is missing, slow or unsure, the hook
 reviews in the default order. A fix pass is never skipped and goes back to the reviewer
 that asked for it. In testing, a decision took about 1 second and cost about $0.00003.
-Set `"jevRouting": false` to turn routing off. `jevConfidence` (0.5 to 0.99, 0.80 when unset) sets the
+
+`consult_peer` uses JEV too, with one question only: which available peer gives the most
+useful second opinion on this question. Its criteria are written for advice rather than for
+finding problems (Codex for concrete code questions, Claude for plans and claims against
+evidence, Cursor for short self-contained questions, and so on). A consult is never skipped,
+and when JEV is missing or unsure the question goes down the default chain.
+
+Set `"jevRouting": false` to turn routing off, for reviews and consults alike. `jevConfidence` (0.5 to 0.99, 0.80 when unset) sets the
 confidence JEV needs before the hook acts on its answer, for skips and reviewer picks alike.
 The 0.20 lead still applies.
 
