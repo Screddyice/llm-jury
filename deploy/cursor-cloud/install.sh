@@ -7,6 +7,9 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NODE_VERSION="${LLMJURY_NODE_VERSION:-22.23.4}"
+# JEV runtime: teamnebula-ai/mcp-tools at the commit the Mac runs. Private repo,
+# so the environment's GitHub access must include it.
+JEV_REF="${LLMJURY_JEV_REF:-199067985edd963aa9064be88ce104bce90657e7}"
 
 copy_peer_scripts() {
   local dest="${HOME}/.local/lib/llmjury"
@@ -99,6 +102,32 @@ ensure_codex() {
   link_tool "$bin" codex
 }
 
+ensure_jev() {
+  # JEV is optional: without it the review hook keeps its fixed reviewer order.
+  local releases="${HOME}/.local/share/jev/releases" dest
+  dest="$releases/$JEV_REF"
+  if [ -f "$dest/dist/jev.js" ] && [ -f "$dest/node-path" ]; then
+    ln -sfn "$dest" "${HOME}/.local/share/jev/current"
+    return 0
+  fi
+  echo "llmjury-cloud: building JEV from teamnebula-ai/mcp-tools@${JEV_REF}" >&2
+  local tmp
+  tmp="$(mktemp -d)"
+  if ! git clone -q https://github.com/teamnebula-ai/mcp-tools.git "$tmp/mcp-tools" \
+      || ! git -C "$tmp/mcp-tools" checkout -q "$JEV_REF" \
+      || ! (cd "$tmp/mcp-tools" && npm ci --no-audit --no-fund && npm run build); then
+    echo "llmjury-cloud: could not build JEV (does this environment's GitHub access include teamnebula-ai/mcp-tools?). JEV stays off." >&2
+    rm -rf "$tmp"
+    return 0
+  fi
+  mkdir -p "$releases"
+  rm -rf "$dest"
+  mv "$tmp/mcp-tools" "$dest"
+  rm -rf "$tmp"
+  command -v node >"$dest/node-path"
+  ln -sfn "$dest" "${HOME}/.local/share/jev/current"
+}
+
 install_package() {
   echo "llmjury-cloud: installing llm-jury-verify for ${USER:-the current user}" >&2
   if ! python3 -m pip install --user "$root"; then
@@ -115,6 +144,7 @@ main() {
   ensure_claude
   ensure_codex
   install_package
+  ensure_jev
   copy_peer_scripts
   if [ -w /usr/local/bin ]; then
     ln -sfn "${HOME}/.local/bin/llmjury-consult-peer" /usr/local/bin/llmjury-consult-peer

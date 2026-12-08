@@ -613,6 +613,12 @@ dashboard MCP command, and smoke test are in
 installer is separate and still writes `~/.cursor`, `~/.claude`, and
 `~/.codex`.
 
+JEV, which picks the reviewer for each turn, can run there too. Each Cursor
+account's environment carries its own OpenRouter key (`JEV_OPENROUTER_API_KEY`)
+and names the OpenRouter user that must own it (`JEV_OPENROUTER_OWNER`). A key
+pasted into the wrong account's environment is refused at boot, and the review
+hook falls back to its fixed reviewer order. See step 7 of that README.
+
 ## Codex Fusion
 
 ### Choosing a pathway and prioritizing scarce local capacity

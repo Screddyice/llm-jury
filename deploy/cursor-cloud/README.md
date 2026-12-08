@@ -222,6 +222,42 @@ python3 -c 'import json,os; rows=[json.loads(l) for l in open(os.path.expanduser
 A peer answer from `consult_peer` appends that ledger row. `cost_usd` is 0
 because the subscription already paid for the call.
 
+## 7. JEV for this Cursor account (optional)
+
+JEV decides which peer reviews a turn. Without it the hook uses its fixed
+order, so this step is optional. Each Cursor account gets its own JEV key, so
+JEV spend lands on that account's OpenRouter bill:
+
+| Cursor account | `JEV_OPENROUTER_API_KEY` comes from | `JEV_ACCOUNT` |
+| --- | --- | --- |
+| Personal | the personal key in `~/.config/jev/runtime.env` on the owner's Mac | `personal` |
+| Team Nebula admin | the Team Nebula JEV secret in Secret Manager (the one `jev-mcp-admin` reads) | `teamnebula` |
+
+In that account's environment, add:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `JEV_OPENROUTER_API_KEY` | secret | the inference key for this account |
+| `JEV_OPENROUTER_OWNER` | variable | the `creator_user_id` OpenRouter reports for that key |
+| `JEV_OPENROUTER_WORKSPACE` | variable, optional | its `workspace_id` |
+| `JEV_ACCOUNT` | variable | `personal` or `teamnebula`, used in messages |
+
+Read the owner and workspace without printing the key:
+
+```bash
+curl -s https://openrouter.ai/api/v1/key -H "Authorization: Bearer $KEY" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["creator_user_id"], d["workspace_id"])'
+```
+
+`install.sh` builds JEV from `teamnebula-ai/mcp-tools` at `LLMJURY_JEV_REF`
+(default: the commit the Mac runs). That repo is private, so the environment's
+GitHub access has to include it; otherwise the build prints a warning and JEV
+stays off. On every boot `start.sh` runs `python3 -m llmjury.cloud_jev check`.
+It asks OpenRouter who owns the key and installs `~/.local/bin/jev-mcp` only
+when the owner (and workspace, when set) match. A missing owner, a management
+key, the other account's key, or an OpenRouter error leaves JEV off and says
+why in the boot log. The key is never printed.
+
 ## What is not automatic
 
 - Saving the two secrets, and reseeding `CODEX_AUTH_JSON` after a refresh.

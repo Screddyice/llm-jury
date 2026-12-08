@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# JEV MCP server on a Cursor cloud agent. start.sh installs this as
+# ~/.local/bin/jev-mcp only after `python3 -m llmjury.cloud_jev check` verified
+# that JEV_OPENROUTER_API_KEY belongs to this Cursor account's OpenRouter owner.
+# The peer hooks find JEV at that path. The key stays in this process's memory.
+set -euo pipefail
+runtime="${HOME}/.local/share/jev/current"
+if [ -z "${JEV_OPENROUTER_API_KEY:-}" ]; then
+  echo "JEV startup failed: JEV_OPENROUTER_API_KEY is not set." >&2
+  exit 1
+fi
+if [ ! -f "$runtime/dist/jev.js" ] || [ ! -f "$runtime/node-path" ]; then
+  echo "JEV startup failed: the JEV runtime is not installed at $runtime." >&2
+  exit 1
+fi
+node="$(cat "$runtime/node-path")"
+exec env -i HOME="$HOME" PATH="/usr/local/bin:/usr/bin:/bin" \
+  JEV_OPENROUTER_API_KEY="$JEV_OPENROUTER_API_KEY" "$node" "$runtime/dist/jev.js"
