@@ -51,7 +51,8 @@ def server_identity(action, author=None):
 def ask(author, use, question, context):
     """Ask the author's chain; each peer gets one retry for an unusable reply."""
     instructions = f"{PROMPT} {OUTPUT_FORMAT}\n\nQuestion: {question}\n\nSupplied context:\n"
-    name, answer = peer.ask_chain(author, use, instructions, context, attempts=2)
+    summary = f"KIND OF WORK: a question to a peer\nQUESTION: {question}\nCONTEXT:\n{context[:8000] or '(none)'}"
+    name, answer = peer.ask_chain(author, use, instructions, context, attempts=2, summary=summary)
     if answer is None:
         return None
     return {**answer, "peer": peer.PEER_NAMES[name]}
@@ -108,7 +109,7 @@ def reply(message, author, name):
     elif method == "tools/list":
         result = {"tools": [{
             "name": name,
-            "description": "Ask another AI coding agent (" + " then ".join(peer.PEER_NAMES[p] for p in peer.chain(author, "consult")) + ", whichever is available) for an independent, read-only second opinion during coding. Send the minimal question and safe excerpt. Returns advice and which peer gave it.",
+            "description": "Ask another AI coding agent (" + " or ".join(peer.PEER_NAMES[p] for p in peer.chain(author, "consult")) + ") for an independent, read-only second opinion during coding. When JEV routing is on, JEV picks which available peer suits the question; otherwise they are tried in that order. Send the minimal question and safe excerpt. Returns advice and which peer gave it.",
             "inputSchema": {"type": "object", "additionalProperties": False,
                             "required": ["repo_path", "question"], "properties": {
                                 "repo_path": {"type": "string", "description": "Absolute path to the folder you are working in (any folder except a client or RS21 checkout)"},

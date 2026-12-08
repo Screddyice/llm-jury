@@ -1128,6 +1128,45 @@ def test_routing_falls_back_when_jev_is_missing_or_off(repo, tmp_path, monkeypat
     assert [c[0] for c in calls] == ["codex"] and logged(tmp_path)[-1]["route"]["error"] == "no JEV answer"
     write_config(tmp_path / "home", {**OWNER_CONFIG, "jevRouting": False})
     assert peer.route("claude", ["codex", "cursor"], "text", True) == (False, ["codex", "cursor"])
+    assert peer.route("claude", ["codex", "cursor"], "text", False, use="consult") == (False, ["codex", "cursor"])
+
+
+def test_jev_routes_a_consult_to_the_best_peer(repo, tmp_path, monkeypatch):
+    calls = fake_peers(monkeypatch, {"codex": APPROVE, "grok": APPROVE})
+    asked = []
+
+    def decide(text, questions, timeout=20):
+        asked.append((text, questions))
+        return {"answers": {"consultant": {"choice": "grok", "confidence": 0.95,
+                                           "probabilities": {"grok": 0.97, "codex": 0.01, "cursor": 0.01,
+                                                             "devin": 0.01}}},
+                "usage": {"cost": 0.00002}}
+
+    monkeypatch.setattr(peer, "jev_decide", decide)
+    result = consult.tool_call("claude", {"repo_path": str(repo), "question": "Is the EU AI Act in force yet?"})
+    assert result["isError"] is False and json.loads(result["content"][0]["text"])["peer"] == "Grok"
+    assert [c[0] for c in calls] == ["grok"]
+    text, questions = asked[0]
+    assert list(questions) == ["consultant"]  # a consult is never skipped
+    criteria = questions["consultant"]["criteria"]
+    assert "second opinion" in questions["consultant"]["instructions"]
+    assert criteria["codex"] == peer.CONSULT_STRENGTHS["codex"]
+    assert "Authors accepted most of its code findings" in criteria["codex"]
+    assert "QUESTION: Is the EU AI Act in force yet?" in text
+    route = logged(tmp_path)[-1]["route"]
+    assert route["use"] == "consult" and route["first"] == "grok"
+
+    calls.clear()
+    monkeypatch.setattr(peer, "jev_decide", lambda *a, **k: None)
+    consult.tool_call("claude", {"repo_path": str(repo), "question": "Sort first?"})
+    assert [c[0] for c in calls] == ["codex"]  # no JEV answer: default chain
+
+    calls.clear()
+    asked.clear()
+    monkeypatch.setattr(peer, "jev_decide", decide)
+    write_config(tmp_path / "home", {**OWNER_CONFIG, "jevRouting": False})
+    consult.tool_call("claude", {"repo_path": str(repo), "question": "Is the EU AI Act in force yet?"})
+    assert asked == [] and [c[0] for c in calls] == ["codex"]
 
 
 def test_a_peer_that_is_out_is_left_alone_for_a_while(repo, tmp_path, monkeypatch):
