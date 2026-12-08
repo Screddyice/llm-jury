@@ -532,6 +532,45 @@ Set `"jevRouting": false` to turn routing off. `jevConfidence` (0.5 to 0.99, 0.8
 confidence JEV needs before the hook acts on its answer, for skips and reviewer picks alike.
 The 0.20 lead still applies.
 
+#### Set up JEV (optional)
+
+JEV is optional. Without it, every turn is reviewed in the default order. To turn it on:
+
+1. **Make an OpenRouter account and key.** Sign in at [openrouter.ai](https://openrouter.ai),
+   add credit, and create an API key under Settings → Keys. Use an ordinary inference key,
+   not a management key, and give it a monthly credit limit. Routing decisions cost a
+   fraction of a cent each, so a few dollars a month is plenty.
+2. **Keep the key out of the repo.** On a workstation, put it in a file only you can read:
+   `~/.config/jev/runtime.env` (folder mode 700, file mode 600) with the line
+   `JEV_OPENROUTER_API_KEY=...`. On a Cursor cloud agent it is an environment secret
+   (see [deploy/cursor-cloud/README.md](deploy/cursor-cloud/README.md), step 7).
+3. **Note who owns the key.** Cloud agents check this before they use a key, so a key
+   pasted into the wrong environment is refused:
+
+   ```bash
+   curl -s https://openrouter.ai/api/v1/key -H "Authorization: Bearer $KEY" \
+     | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["creator_user_id"], d["workspace_id"])'
+   ```
+
+4. **Install a JEV server.** The hook starts `~/.local/bin/jev-mcp` and talks to it as a
+   stdio MCP server. The JEV server Team Nebula uses is not public yet. Any server works if it
+   has one tool, `jev_decide`, that matches this contract:
+
+   - Request: `{"state": {"text": "..."}, "questions": {"<id>": {"type": "choice",
+     "instructions": "...", "criteria": {"<label>": "<what it means>", ...}}}}`
+   - Answer (structured content, or the same JSON as text):
+     `{"answers": {"<id>": {"choice": "<label>", "confidence": 0.0-1.0,
+     "probabilities": {"<label>": 0.0-1.0, ...}}}, "usage": {"cost": 0.00003}}`
+
+   `needs_review` is a valid label: it means "not sure" and the hook ignores it. On a Cursor
+   cloud agent, `install.sh` builds the server from `LLMJURY_JEV_REPO` (any Node package
+   that builds `dist/jev.js` with `npm ci && npm run build` and reads
+   `JEV_OPENROUTER_API_KEY`). Pin a commit with `LLMJURY_JEV_REF`, or set
+   `LLMJURY_JEV_REPO=off` to skip JEV.
+5. **Check it.** End a turn and look at the `route` entry in
+   `~/.llmjury/review-hook/outcomes.jsonl`. It records how long JEV took and what it cost,
+   or `"error": "no JEV answer"` when JEV did not start.
+
 A reviewer that answers with a lasting failure is left alone for a while instead of being
 asked every turn: an hour after a usage limit, six hours after a missing login.
 

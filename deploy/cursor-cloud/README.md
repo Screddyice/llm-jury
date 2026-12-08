@@ -249,10 +249,14 @@ curl -s https://openrouter.ai/api/v1/key -H "Authorization: Bearer $KEY" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["creator_user_id"], d["workspace_id"])'
 ```
 
-`install.sh` builds JEV from `teamnebula-ai/mcp-tools` at `LLMJURY_JEV_REF`
-(default: the commit the Mac runs). That repo is private, so the environment's
-GitHub access has to include it; otherwise the build prints a warning and JEV
-stays off. On every boot `start.sh` runs `python3 -m llmjury.cloud_jev check`.
+New to JEV? Do "Set up JEV" in the main README first: the OpenRouter account,
+the key and the server contract.
+
+`install.sh` builds the JEV server from `LLMJURY_JEV_REPO` at `LLMJURY_JEV_REF`.
+Left unset, it builds Team Nebula's private `teamnebula-ai/mcp-tools` at the
+commit the Mac runs, so the environment's GitHub access has to include that
+repo. If the build fails, it prints a warning and JEV stays off.
+`LLMJURY_JEV_REPO=off` skips it. On every boot `start.sh` runs `python3 -m llmjury.cloud_jev check`.
 It asks OpenRouter who owns the key and installs `~/.local/bin/jev-mcp` only
 when the owner (and workspace, when set) match. A missing owner, a management
 key, the other account's key, or an OpenRouter error leaves JEV off and says
