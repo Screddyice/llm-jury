@@ -7,6 +7,16 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NODE_VERSION="${LLMJURY_NODE_VERSION:-22.23.4}"
+# JEV runtime (optional). Any Node package that builds dist/jev.js with
+# `npm ci && npm run build` and reads JEV_OPENROUTER_API_KEY works; see
+# "Set up JEV" in the README. The default is Team Nebula's private build, so
+# the environment's GitHub access must include it, or set your own repo.
+JEV_REPO="${LLMJURY_JEV_REPO:-https://github.com/teamnebula-ai/mcp-tools.git}"
+if [ -n "${LLMJURY_JEV_REPO:-}" ]; then
+  JEV_REF="${LLMJURY_JEV_REF:-HEAD}"
+else
+  JEV_REF="${LLMJURY_JEV_REF:-199067985edd963aa9064be88ce104bce90657e7}"
+fi
 
 copy_peer_scripts() {
   local dest="${HOME}/.local/lib/llmjury"
@@ -99,6 +109,35 @@ ensure_codex() {
   link_tool "$bin" codex
 }
 
+ensure_jev() {
+  # JEV is optional: without it the review hook keeps its fixed reviewer order.
+  local releases="${HOME}/.local/share/jev/releases" dest
+  if [ "${LLMJURY_JEV_REPO:-}" = "off" ]; then
+    return 0
+  fi
+  dest="$releases/$(printf '%s@%s' "$JEV_REPO" "$JEV_REF" | cksum | cut -d' ' -f1)"
+  if [ -f "$dest/dist/jev.js" ] && [ -f "$dest/node-path" ]; then
+    ln -sfn "$dest" "${HOME}/.local/share/jev/current"
+    return 0
+  fi
+  echo "llmjury-cloud: building JEV from ${JEV_REPO}@${JEV_REF}" >&2
+  local tmp
+  tmp="$(mktemp -d)"
+  if ! git clone -q "$JEV_REPO" "$tmp/mcp-tools" \
+      || ! git -C "$tmp/mcp-tools" checkout -q "$JEV_REF" \
+      || ! (cd "$tmp/mcp-tools" && npm ci --no-audit --no-fund && npm run build); then
+    echo "llmjury-cloud: could not build JEV from ${JEV_REPO} (check this environment's access to it, or set LLMJURY_JEV_REPO=off). JEV stays off." >&2
+    rm -rf "$tmp"
+    return 0
+  fi
+  mkdir -p "$releases"
+  rm -rf "$dest"
+  mv "$tmp/mcp-tools" "$dest"
+  rm -rf "$tmp"
+  command -v node >"$dest/node-path"
+  ln -sfn "$dest" "${HOME}/.local/share/jev/current"
+}
+
 install_package() {
   echo "llmjury-cloud: installing llm-jury-verify for ${USER:-the current user}" >&2
   if ! python3 -m pip install --user "$root"; then
@@ -115,6 +154,7 @@ main() {
   ensure_claude
   ensure_codex
   install_package
+  ensure_jev
   copy_peer_scripts
   if [ -w /usr/local/bin ]; then
     ln -sfn "${HOME}/.local/bin/llmjury-consult-peer" /usr/local/bin/llmjury-consult-peer

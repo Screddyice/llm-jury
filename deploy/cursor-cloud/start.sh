@@ -26,6 +26,16 @@ else
   echo "llmjury-cloud: CLAUDE_CODE_OAUTH_TOKEN is set (value not printed)." >&2
 fi
 
+# JEV: each Cursor account's environment carries its own OpenRouter key. Install
+# the launcher only for a key whose owner matches JEV_OPENROUTER_OWNER.
+jev_state=0
+python3 -m llmjury.cloud_jev check || jev_state=$?
+if [ "$jev_state" -eq 0 ]; then
+  install -m 755 "$root/deploy/cursor-cloud/jev-mcp" "${HOME}/.local/bin/jev-mcp"
+else
+  rm -f "${HOME}/.local/bin/jev-mcp"
+fi
+
 for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY; do
   if [ -n "${!name:-}" ]; then
     echo "llmjury-cloud: ${name} is set. llm-jury will not pass it to Claude or Codex on this cloud agent." >&2
