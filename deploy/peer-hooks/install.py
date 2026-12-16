@@ -1,14 +1,14 @@
-"""Register the Claude Code, Cursor and Codex peer hooks on this machine.
+"""Register the on-request peer consultation server on this machine.
 
 Run with the Python that has llm-jury-verify installed:
 
     python deploy/peer-hooks/install.py [--dry-run]
 
-It copies the two hook scripts to ~/.local/lib/llmjury/, then adds or refreshes the
-peer-consult MCP server and the first-edit and end-of-turn hooks for each agent. Other
-hooks and servers are left alone, a file is backed up before it changes, and a second
-run changes nothing. New or changed Codex hooks run only after you trust them in
-Codex's /hooks screen.
+It copies the two peer scripts to ~/.local/lib/llmjury/ and adds or refreshes the
+peer-consult MCP server for Claude Code, Cursor and Codex. Peers are asked only when the
+person asks (the /consult skill), so it registers no hooks, and it removes the first-edit
+and end-of-turn review hooks that earlier versions registered. Other hooks and servers are
+left alone, a file is backed up before it changes, and a second run changes nothing.
 """
 
 import argparse
@@ -16,16 +16,12 @@ import copy
 import json
 from pathlib import Path
 import re
-import shutil
 import sys
 import time
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = ("provider_review_hook.py", "peer_consult_mcp.py")
-OURS = ("provider_review_hook.py", "peer_consult_mcp.py", "review-hook --host codex")
-REVIEW_TIMEOUT = 600
-REVIEW_ROUNDS = 3  # fix passes a review may ask for in one turn; Cursor enforces it with loop_limit
-EDIT_TIMEOUT = 300
+OURS = ("provider_review_hook.py", "peer_consult_mcp.py", "review-hook --host")
 
 
 def claude_dirs(home):
@@ -68,44 +64,41 @@ class Writer:
         self.write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def is_ours(command):
-    return any(marker in command for marker in OURS)
+def is_ours(hook):
+    """Grok keeps the script in args; the other agents put it in command."""
+    words = [hook.get("command", ""), *hook.get("args", [])]
+    return any(marker in str(word) for word in words for marker in OURS)
 
 
-def nested(command, timeout, matcher=None):
-    entry = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
-    if matcher:
-        entry["matcher"] = matcher
-    return entry
+def remove_hooks(data, keep_positions=False):
+    """Drop our automatic review hooks, in the nested (Claude, Codex, Grok) or flat (Cursor) layout.
 
-
-def already_installed(items, entry, ours):
-    """True when entry is our only registration, wherever it sits among other tools' hooks."""
-    mine = [item for item in items if ours(item)]
-    return mine == [entry]
-
-
-def set_nested_hook(data, event, entry):
-    """Claude/Codex layout: hooks[event] = [{matcher?, hooks: [{command}]}]."""
-    current = data.setdefault("hooks", {}).get(event, [])
-    if already_installed(current, entry, lambda item: any(
-            is_ours(hook.get("command", "")) for hook in item.get("hooks", []))):
-        return
-    entries = []
-    for item in current:
-        kept = [hook for hook in item.get("hooks", []) if not is_ours(hook.get("command", ""))]
-        if kept:
-            entries.append({**item, "hooks": kept})
-    data["hooks"][event] = entries + [entry]
-
-
-def set_flat_hook(data, event, entry):
-    """Cursor layout: hooks[event] = [{command, matcher?, timeout?}]."""
-    current = data.setdefault("hooks", {}).get(event, [])
-    if already_installed(current, entry, lambda hook: is_ours(hook.get("command", ""))):
-        return
-    kept = [hook for hook in current if not is_ours(hook.get("command", ""))]
-    data["hooks"][event] = kept + [entry]
+    keep_positions leaves an empty group where one of ours sat before other hooks: Codex
+    trusts each hook by its position, so closing the gap would untrust the ones after it.
+    """
+    hooks = data.get("hooks", {})
+    for event, current in list(hooks.items()):
+        entries = []
+        for item in current:
+            if "hooks" not in item:
+                if not is_ours(item):
+                    entries.append(item)
+                continue
+            kept = [hook for hook in item["hooks"] if not is_ours(hook)]
+            if kept == item["hooks"]:
+                entries.append(item)
+            elif kept:
+                entries.append({**item, "hooks": kept})
+            elif keep_positions:
+                entries.append({"hooks": []})
+        if entries == current:
+            continue
+        while entries and entries[-1] == {"hooks": []}:
+            entries.pop()
+        if entries:
+            hooks[event] = entries
+        else:
+            del hooks[event]
 
 
 def mcp_server(python, lib, author):
@@ -128,38 +121,31 @@ def install(home, python, dry_run=False):
     out = Writer(dry_run)
     for name in SCRIPTS:
         out.write(lib / name, (HERE / name).read_text())
-    review = lambda author: f"{python} {lib / 'provider_review_hook.py'} {author}"  # noqa: E731
-    edit = lambda author: f"{python} {lib / 'peer_consult_mcp.py'} after-edit-{author}"  # noqa: E731
+
+    def clean(path, keep_positions=False):
+        if path.exists():
+            out.json(path, lambda data: remove_hooks(data, keep_positions))
 
     for directory in claude_dirs(home):
-        def claude_hooks(data):
-            set_nested_hook(data, "PostToolUse", nested(edit("claude"), EDIT_TIMEOUT, "Edit|Write|MultiEdit"))
-            set_nested_hook(data, "Stop", nested(review("claude"), REVIEW_TIMEOUT))
-        out.json(directory / "settings.json", claude_hooks)
+        clean(directory / "settings.json")
+        clean(directory / "settings.local.json")
         mcp_file = home / ".claude.json" if directory == home / ".claude" else directory / ".claude.json"
         out.json(mcp_file, lambda d: d.setdefault("mcpServers", {}).__setitem__(
             "peer-consult", mcp_server(python, lib, "claude")))
 
     cursor = home / ".cursor"
     if cursor.is_dir():
-        def cursor_hooks(data):
-            data.setdefault("version", 1)
-            set_flat_hook(data, "postToolUse", {"command": edit("cursor"), "timeout": EDIT_TIMEOUT,
-                                                "matcher": "Write|Edit|StrReplace|ApplyPatch"})
-            set_flat_hook(data, "stop", {"command": review("cursor"), "timeout": REVIEW_TIMEOUT,
-                                         "loop_limit": REVIEW_ROUNDS})
-        out.json(cursor / "hooks.json", cursor_hooks)
+        clean(cursor / "hooks.json")
         out.json(cursor / "mcp.json", lambda d: d.setdefault("mcpServers", {}).__setitem__(
             "peer-consult", mcp_server(python, lib, "cursor")))
 
     codex = home / ".codex"
     if codex.is_dir():
-        def codex_hooks(data):
-            set_nested_hook(data, "PostToolUse", nested(edit("codex"), EDIT_TIMEOUT))
-            set_nested_hook(data, "Stop", nested(review("codex"), REVIEW_TIMEOUT))
-        out.json(codex / "hooks.json", codex_hooks)
+        clean(codex / "hooks.json", keep_positions=True)
         config = codex / "config.toml"
         out.write(config, codex_toml(config.read_text() if config.exists() else "", python, lib))
+
+    clean(home / ".grok" / "hooks" / "peer-review.json")
     return out.changed
 
 
@@ -173,8 +159,8 @@ def main(argv=None):
     print(f"{verb} {len(changed)} file(s):" if changed else "Already up to date.")
     for path in changed:
         print(f"  {path}")
-    if changed and not args.dry_run and shutil.which("codex"):
-        print("Open Codex and trust the new peer hooks in /hooks; restart running agents.")
+    if changed and not args.dry_run:
+        print("Restart running agents so they pick this up.")
     return 0
 
 
