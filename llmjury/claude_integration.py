@@ -17,7 +17,8 @@ def _panel_tags():
 SKILL = """\
 ---
 name: llm-jury-delegate
-description: "Delegate bounded implementation and execution tasks from Claude Code to Codex, with Claude reviewing Codex's diff, while keeping local Ollama models verifier-gated for testable code units."
+description: "Delegate bounded implementation and execution tasks from Claude Code to Codex, with Claude reviewing Codex's diff, while keeping local Ollama models verifier-gated for testable code units. Runs only when the user invokes it."
+disable-model-invocation: true
 ---
 
 # LLM-Jury Delegation
@@ -56,7 +57,7 @@ and the repository instructions.
 AGENT = """\
 ---
 name: llm-jury-fusion
-description: "Produces a COUNCIL-VERIFIED answer to a verifiable coding subtask by driving `llmjury solve` (local Ollama council, real verifier, optional frontier escalation) through Bash. Inherits the session model, so it works in every Claude Code session type — terminal, desktop app, cron — with no dependency on a local model router or custom base URL. Use ONLY when the task admits a mechanical oracle: a function with defined input→output, an algorithmic problem, or a bugfix a test reproduces. NOT for design, refactors, exploration, or prose — without a checkable answer the jury adds nothing."
+description: "Use ONLY when the user asks for LLM-Jury or the council by name, never on your own initiative. Produces a COUNCIL-VERIFIED answer to a verifiable coding subtask by driving `llmjury solve` (local Ollama council, real verifier, optional frontier escalation) through Bash. Inherits the session model, so it works in every Claude Code session type — terminal, desktop app, cron — with no dependency on a local model router or custom base URL. The task must also admit a mechanical oracle: a function with defined input→output, an algorithmic problem, or a bugfix a test reproduces. NOT for design, refactors, exploration, or prose — without a checkable answer the jury adds nothing."
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 

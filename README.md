@@ -125,7 +125,9 @@ llmjury install-claude
 llmjury install-codex
 ```
 
-Restart Claude Code and Codex after the first install so each discovers its skill.
+Restart Claude Code and Codex after the first install so each discovers its skill. None of them
+starts on its own: the Claude skill runs only when you type `/llm-jury-delegate`, and the Claude
+agent and Codex skill are told to run only when you ask for LLM-Jury by name.
 
 ### Agent frontmatter rules
 
@@ -272,10 +274,11 @@ and Bash available. It loads no MCP servers (`--strict-mcp-config`), because a l
 catalog alone can push the request past the context limit; `llmjury plan` now does the
 same. Reviews give Claude only Read, Glob and Grep, and run Codex with `--sandbox read-only`.
 
-### Automatic cross-review (Stop hook)
+### Automatic cross-review (Stop hook, off by default)
 
-`llmjury review-hook --host claude|codex` makes the cross-review automatic. Register it
-as a Stop hook in both agents. When a turn ends with changed files, the other agent
+Nothing in this repository registers this hook. `llmjury review-hook --host claude|codex`
+makes the cross-review automatic only if you add it yourself as a Stop hook in both agents,
+and the [peer installer](#peer-consultation-on-request) removes it again. With it on, when a turn ends with changed files, the other agent
 reviews the diff. If it requests changes, the hook blocks the stop and the findings
 become the agent's next prompt:
 
@@ -310,10 +313,15 @@ become the agent's next prompt:
 - An approval, a missing CLI, a timeout, or any other error lets the agent stop
   normally. The hook never breaks a session.
 
-### Claude Code and Cursor peer hooks
+### Peer consultation on request
 
-`deploy/peer-hooks/` holds the scripts that make Claude Code and Cursor consult and
-review each other on a workstation. They import `llmjury`, so they run with the Python
+Another model is asked only when you ask for it: type `/consult` (the skill in
+[claude-code-harness](https://github.com/Screddyice/claude-code-harness)) or ask for a second
+opinion. Until December 2026 the first edit of a session and the end of every turn were also
+reviewed automatically; the installer no longer registers those hooks and removes them where
+an earlier version did.
+
+`deploy/peer-hooks/` holds the scripts behind it for Claude Code, Cursor and Codex. They import `llmjury`, so they run with the Python
 that has `llm-jury-verify` installed. To set everything up, run the installer with that
 Python:
 
@@ -323,16 +331,17 @@ python deploy/peer-hooks/install.py
 ```
 
 It copies both scripts to `~/.local/lib/llmjury/`, then registers the `peer-consult` MCP
-server and the first-edit and end-of-turn hooks for Claude Code (`~/.claude/settings.json`,
-`~/.claude.json`, plus the profile named by `claudeConfigDir`), Cursor (`~/.cursor/`) and
-Codex (`~/.codex/`). It replaces only its own entries and the legacy
-`llmjury review-hook --host codex` Stop hook, keeps every other hook and server, backs a
+server for Claude Code (`~/.claude.json`, plus the profile named by `claudeConfigDir`), Cursor
+(`~/.cursor/`) and Codex (`~/.codex/`). It removes its own old first-edit and end-of-turn hooks
+and any `llmjury review-hook` Stop hook from those agents and from Grok
+(`~/.grok/hooks/peer-review.json`), keeps every other hook and server, backs a
 file up as `<file>.bak-<time>-peer` before changing it, and changes nothing on a second
 run. A file counts as unchanged when its settings already match, even if another tool has
 since added its own hook after ours, the file has no final newline, or it holds non-ASCII
 text such as an em dash; when a file does change, non-ASCII text is written as typed rather
-than as `\u` escapes. Re-run it after pulling a change to the hook scripts. Afterwards, restart the agents
-and trust the new hooks in Codex's `/hooks` screen.
+than as `\u` escapes. Codex trusts each hook by its position, so in
+`~/.codex/hooks.json` a removed hook leaves an empty group and the hooks after it stay trusted.
+Re-run it after pulling a change to the scripts, then restart the agents.
 
 Machine-specific settings stay out of the repository, in `~/.config/llmjury/peer-review.json`:
 
@@ -392,9 +401,12 @@ reviewer in 212 turns. Reviewers flagged 90% of the turns that had lost tool cal
 of the turns with no tools. Authors rejected about half of all chat findings, most often
 because the reviewer could not see the evidence.
 
+The installer registers only the first row. The other two are the commands to register by hand
+if you want automatic review back; everything about reviews in this section applies only then.
+
 | What | Claude Code side | Cursor side |
 |---|---|---|
-| Ask a peer mid-task | MCP server `peer_consult_mcp.py serve claude` exposes `consult_peer` | MCP server `peer_consult_mcp.py serve cursor` exposes `consult_peer` |
+| Ask a peer when you ask for it | MCP server `peer_consult_mcp.py serve claude` exposes `consult_peer` | MCP server `peer_consult_mcp.py serve cursor` exposes `consult_peer` |
 | Review the first edit of a session | PostToolUse hook `peer_consult_mcp.py after-edit-claude` (matcher `Edit\|Write\|MultiEdit`) | `postToolUse` hook `peer_consult_mcp.py after-edit-cursor` |
 | Review the turn at the end (its code changes, or else its answer) | Stop hook `provider_review_hook.py claude` | `stop` hook `provider_review_hook.py cursor` |
 
@@ -510,7 +522,7 @@ last round, Claude Code shows `Peer review: stopped after N rounds of fixes this
 
 The count uses the host's own signal (`stop_hook_active`, Cursor's `loop_count`). For a host
 that sends none, a stop with the same request as the last blocked round counts as the same
-turn. The installer sets Cursor's `loop_limit` to 3 to match. A review stops asking further
+turn. Set `loop_limit` to 3 on a Cursor hook to match. A review stops asking further
 peers after 240 seconds, so a slow chain does not hold the turn.
 
 Before this, the hook reviewed once per turn and never checked the fix. In the November 2026
@@ -579,8 +591,7 @@ that folder from its own installed location, following links to it or to its fol
 1. **Codex custom instructions** (ChatGPT settings, applied to every Codex task):
    "If `CURSOR_API_KEY` is set, first run
    `curl -fsSL https://raw.githubusercontent.com/Screddyice/llm-jury/main/deploy/codex-cloud/setup.sh | bash`,
-   then use the `cursor-consult` path it prints for a second opinion before material
-   decisions, when stuck, and before finishing." Environments without the key skip it.
+   then use the `cursor-consult` path it prints only when I ask for a second opinion." Environments without the key skip it.
 2. **HTTP secret** `CURSOR_API_KEY` in each environment that may use Cursor, allowed only
    for `api2.cursor.sh`, `api3.cursor.sh` and `api.cursor.com`. The proxy swaps in the
    real key for those hosts, so the key itself never sits in the container.

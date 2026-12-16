@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 
-MANAGED_MARKER = "<!-- managed by llmjury install-codex; version: 6 -->"
+MANAGED_MARKER = "<!-- managed by llmjury install-codex; version: 7 -->"
 MANAGED_PREFIX = "<!-- managed by llmjury install-codex; version:"
 LEGACY_MANAGED_DIGESTS = {
     "a2e067b1e03119e0ac9ea267b86db3f11e2a13c0a14a9cfc2f463011b3109a50",
@@ -16,14 +16,14 @@ LEGACY_MANAGED_DIGESTS = {
 SKILL = """\
 ---
 name: llm-jury-orchestrate
-description: Use LLM-Jury inside the Codex app for verifier-shaped code tasks, local-first fusion, and optional Claude planning.
+description: Only when the user asks for LLM-Jury or fusion by name. Use LLM-Jury inside the Codex app for verifier-shaped code tasks, local-first fusion, and optional Claude planning.
 ---
-<!-- managed by llmjury install-codex; version: 6 -->
+<!-- managed by llmjury install-codex; version: 7 -->
 
 # LLM-Jury in the Codex app
 
-Use this skill when the user asks for LLM-Jury or fusion, or when a code unit has a
-trustworthy functional or stdin/stdout oracle. Codex remains the implementation agent.
+Use this skill only when the user asks for LLM-Jury or fusion by name, never on your own
+initiative. The code unit also needs a trustworthy functional or stdin/stdout oracle. Codex remains the implementation agent.
 LLM-Jury proposes code, and its verifier decides whether Codex may use that candidate.
 
 ## Choose a jury-shaped unit
