@@ -1339,6 +1339,47 @@ def _git_line(cwd, *args):
     return output.stdout.strip().split("\n")[0]
 
 
+def _upstream_reflog(cwd, upstream):
+    """(old, new, unix time, subject) for each update of a remote-tracking ref, oldest first."""
+    location = _git_line(cwd, "rev-parse", "--git-path", "logs/" + upstream)
+    if not location:
+        return []
+    path = Path(location)
+    if not path.is_absolute():
+        path = Path(cwd) / path
+    try:
+        entries = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in entries:
+        meta, _, subject = line.partition("\t")
+        fields = meta.split()
+        if len(fields) < 4:
+            continue
+        try:
+            stamp = int(fields[-2])
+        except ValueError:
+            continue
+        rows.append((fields[0], fields[1], stamp, subject))
+    return rows
+
+
+def _before_session_pushes(cwd, upstream, after, since):
+    """The upstream commit before this session's pushes, or "" when the branch was created then."""
+    rows = _upstream_reflog(cwd, upstream)
+    if not rows or rows[-1][1] != after:
+        return ""
+    before = rows[-1][0]
+    for old, _new, stamp, subject in reversed(rows[:-1]):
+        if stamp < since or not subject.startswith("update by push"):
+            break
+        before = old
+    if not before or set(before) == {"0"}:
+        return ""
+    return _git_line(cwd, "rev-parse", "--verify", "--quiet", before + "^{commit}")
+
+
 def pushed_range(cwd, reviewed, since):
     """(before, after) for commits this session pushed to the branch's upstream and no review
     has seen, or None. A push is read from the upstream ref's own log, so commits that arrive
@@ -1358,9 +1399,22 @@ def pushed_range(cwd, reviewed, since):
         kept = run(["/usr/bin/git", "-C", cwd, "merge-base", "--is-ancestor", reviewed, after], cwd=cwd, timeout=7)
         if kept is not None and kept.returncode == 0:
             return reviewed, after
-    # A first push, or one that rewrote the branch: the commits no other remote branch holds.
-    first = _git_line(cwd, "rev-list", "--reverse", after, "--not",
-                      "--exclude=" + upstream[len("refs/remotes/"):], "--remotes")
+    # The previous upstream tip is the base of a push to a branch that already existed,
+    # including the default branch. refs/remotes/<remote>/HEAD is not another branch, and
+    # excluding only the upstream leaves that alias in --remotes, which hides the push.
+    before = _before_session_pushes(cwd, upstream, after, since)
+    if before and before != after:
+        return before, after
+    # A first push of a new branch, or one whose previous tip is gone: commits no other
+    # remote branch holds. Remote HEAD aliases are not branches.
+    exclude = ["--exclude=" + upstream[len("refs/remotes/"):]]
+    listed = run(["/usr/bin/git", "-C", cwd, "for-each-ref", "--format=%(refname)", "refs/remotes"],
+                 cwd=cwd, timeout=7)
+    if listed is not None and listed.returncode == 0:
+        for ref in listed.stdout.splitlines():
+            if ref.endswith("/HEAD") and ref.startswith("refs/remotes/"):
+                exclude.append("--exclude=" + ref[len("refs/remotes/"):])
+    first = _git_line(cwd, "rev-list", "--reverse", after, "--not", *exclude, "--remotes")
     if not first:
         return None
     return _git_line(cwd, "rev-parse", "--verify", "--quiet", first + "^") or EMPTY_TREE, after
