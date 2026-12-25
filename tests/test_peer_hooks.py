@@ -1351,3 +1351,57 @@ def test_push_mode_has_no_first_edit_review(repo, tmp_path, monkeypatch, capsys)
     monkeypatch.delenv("LLMJURY_NESTED", raising=False)
     consult.after_edit("claude")
     assert capsys.readouterr().out == "" and calls == []
+
+
+def cloned_default_branch(tmp_path, keep_head=True):
+    """A clone whose upstream is the default branch, as a normal git clone leaves it."""
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    git(seed, "init", "-q", "-b", "main")
+    (seed / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 0 }\n")
+    git(seed, "add", ".")
+    git(seed, *COMMIT, "init")
+    (seed / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 1 }\n")
+    git(seed, *PUSH_COMMIT, "earlier")
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(seed, "remote", "add", "origin", str(remote))
+    git(seed, "push", "-q", "origin", "main")
+    git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    work = tmp_path / "work"
+    git(tmp_path, "clone", "-q", str(remote), str(work))
+    git(work, "remote", "set-url", "origin", "https://github.com/example-org/some-app.git")
+    git(work, "remote", "set-url", "--push", "origin", str(remote))
+    if not keep_head:
+        git(work, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    return work
+
+
+def push_default(work, value):
+    (work / "main.go").write_text(f"package main\n\nfunc avg(xs []int) int {{ return {value} }}\n")
+    git(work, *PUSH_COMMIT, "change avg")
+    git(work, "push", "-q", "origin", "main")
+
+
+def test_push_mode_reviews_a_push_to_the_default_branch(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    work = cloned_default_branch(tmp_path)
+    head = subprocess.run(["git", "symbolic-ref", "refs/remotes/origin/HEAD"], cwd=work, capture_output=True, text=True)
+    assert head.stdout.strip() == "refs/remotes/origin/main"
+    push_default(work, -1)
+    assert push_stop(work, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0] and "return 1" in seen[0] and "return 0" not in seen[0]
+
+    push_default(work, -2)
+    assert push_stop(work, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 2 and "return -2" in seen[1] and "return -1" in seen[1] and "return 1" not in seen[1]
+
+
+def test_push_mode_reviews_the_default_branch_when_origin_head_is_absent(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    work = cloned_default_branch(tmp_path, keep_head=False)
+    push_default(work, -1)
+    assert push_stop(work, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0] and "return 1" in seen[0] and "return 0" not in seen[0]
