@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Peers are asked only on request.** `deploy/peer-hooks/install.py` no longer registers the
+  first-edit and end-of-turn review hooks, and removes them (and `llmjury review-hook`) from
+  Claude Code, Cursor, Codex and Grok. It still registers the `peer-consult` server that
+  `/consult` uses. The installed skills and agent no longer start on their own.
+
 - **Keep the Claude rescue working in Claude desktop sessions.** The desktop app points
   `CLAUDE_CONFIG_DIR` at a directory with no login, so the nested `claude` printed
   "Not logged in" on stdout, exited 1, and the run ended unverified with no reason shown.

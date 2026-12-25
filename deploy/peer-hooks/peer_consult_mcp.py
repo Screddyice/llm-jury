@@ -108,7 +108,7 @@ def reply(message, author, name):
     elif method == "tools/list":
         result = {"tools": [{
             "name": name,
-            "description": "Ask another AI coding agent (" + " then ".join(peer.PEER_NAMES[p] for p in peer.chain(author, "consult")) + ", whichever is available) for an independent, read-only second opinion during coding. Send the minimal question and safe excerpt. Returns advice and which peer gave it.",
+            "description": "Ask another AI coding agent (" + " then ".join(peer.PEER_NAMES[p] for p in peer.chain(author, "consult")) + ", whichever is available) for an independent, read-only second opinion. Call it only when the person asks for one (/consult, \"second opinion\", \"ask another model\"), never on your own initiative. Send the minimal question and safe excerpt. Returns advice and which peer gave it.",
             "inputSchema": {"type": "object", "additionalProperties": False,
                             "required": ["repo_path", "question"], "properties": {
                                 "repo_path": {"type": "string", "description": "Absolute path to the folder you are working in (any folder except a client or RS21 checkout)"},
@@ -218,6 +218,9 @@ def after_edit(host):
     if peer.review_when() == "push":
         return  # review waits for the push
     event = json.load(sys.stdin)
+    # The native Cursor hook already reviews this edit.
+    if host == "claude" and event.get("cursor_version"):
+        return
     cwd = event.get("cwd")
     if not cwd:
         roots = event.get("workspace_roots") or []

@@ -1,6 +1,7 @@
 """The Claude Code <-> Cursor peer hooks in deploy/peer-hooks."""
 
 import calendar
+import io
 import json
 import os
 from pathlib import Path
@@ -118,6 +119,22 @@ def test_first_edit_review_runs_once_per_session_through_the_chain(repo, monkeyp
     assert "In-session peer review from Codex" in first
     assert second == ""
     assert [c[0] for c in calls] == ["codex"]
+
+
+def test_claude_hook_skips_edits_cursor_already_reviews(repo, monkeypatch, capsys):
+    # Cursor imports Claude Code hooks; its own after-edit-cursor hook reviews the edit.
+    calls = fake_peers(monkeypatch, {"codex": APPROVE})
+    monkeypatch.delenv(peer.review_hook.NESTED_ENV, raising=False)
+    monkeypatch.delenv("LLMJURY_CROSS_REVIEW", raising=False)
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 4 }\n")
+    event = {"session_id": "cur1", "cwd": str(repo), "cursor_version": "1.7.0",
+             "tool_input": {"file_path": str(repo / "main.go")}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+
+    consult.after_edit("claude")
+
+    assert calls == []
+    assert capsys.readouterr().out == ""
 
 
 def test_codex_first_edit_finds_the_change_through_git(repo, monkeypatch):

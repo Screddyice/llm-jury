@@ -62,8 +62,8 @@ if ! grep -qsF "$marker" "$HOME/.codex/AGENTS.md"; then
 
 $marker
 ## Second opinion from Cursor
-Before a material implementation decision, when stuck on a non-obvious failure, and
-before you finish a non-trivial change, ask Cursor for a read-only second opinion:
+Only when the task asks for a second opinion (for example /consult), ask Cursor for a
+read-only one. Never ask on your own initiative:
 
     ~/.local/bin/cursor-consult "one precise question" path/to/changed_file [more files]
 
