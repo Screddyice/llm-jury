@@ -19,7 +19,7 @@ There are **no runtime dependencies** — keep it that way unless there's a stro
 python tests/test_llmjury.py        # offline — no API keys, no network
 ```
 
-Crow CI runs these on every PR and on pushes to `main` (`.woodpecker.yaml`).
+GitHub Actions runs these on every PR and on pushes to `main` (`.github/workflows/test.yml`).
 
 ## Ground rules
 
