@@ -1070,10 +1070,10 @@ def _claude_envelope(payload):
     return json.dumps({"type": "result", "is_error": False, "structured_output": payload})
 
 
-def test_claude_delegator_confines_tools_and_drops_nested_marker(monkeypatch):
+def test_claude_delegator_confines_tools_and_drops_nested_marker():
+    from unittest.mock import patch
     from llmjury.delegation import ClaudeDelegator
 
-    monkeypatch.setenv("CLAUDECODE", "1")
     calls = []
 
     def runner(cmd, **kw):
@@ -1084,7 +1084,8 @@ def test_claude_delegator_confines_tools_and_drops_nested_marker(monkeypatch):
         }), "")
 
     with tempfile.TemporaryDirectory() as workspace:
-        result = ClaudeDelegator(runner=runner).delegate("Fix the parser.", workspace)
+        with patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            result = ClaudeDelegator(runner=runner).delegate("Fix the parser.", workspace)
         cmd, kw = calls[0]
         assert kw["cwd"] == str(Path(workspace).resolve())
     assert result.status == "completed" and result.changed_files == ["a.py"]
