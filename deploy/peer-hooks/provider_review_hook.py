@@ -833,12 +833,13 @@ def head_log(cwd, limit=500):
 
 
 def safe_diff(cwd, before, after, baseline=None, transcript=None):
-    """The patch a peer reviews, or "" when there is nothing safe or nothing of the author's."""
+    """The patch a peer reviews, "" when there is nothing safe or nothing of the author's,
+    or None when git could not produce the diff."""
     command = ["/usr/bin/git", "--literal-pathspecs", "-C", cwd, "diff", "--no-ext-diff", "--relative",
                "--ignore-submodules=all"]
     names = run(command + ["--name-only", "--no-renames", "-z", before, after, "--", "."], cwd=cwd, timeout=7)
     if names is None or names.returncode != 0:
-        return ""
+        return None
     paths = [name for name in names.stdout.split("\0") if name]
     if any(CREDENTIAL_PATH.search(name) for name in paths):
         return ""
@@ -849,7 +850,7 @@ def safe_diff(cwd, before, after, baseline=None, transcript=None):
     for start in range(0, len(own), 200):
         part = run(command + [before, after, "--", *own[start:start + 200]], cwd=cwd, timeout=20)
         if part is None or part.returncode != 0:
-            return ""
+            return None
         diff += part.stdout
         if len(diff) > 4 * MAX_PROMPT_BYTES:
             break  # far more than a review sends; the caller cuts it to size
@@ -1245,7 +1246,7 @@ def ask_chain(author, use, instructions, content, attempts=1, summary=None):
         tried += [{"peer": peer, "secs": 0, "result": "unavailable", "reason": "still out from an earlier try"}
                   for peer in peers if peer in out]
         peers = [peer for peer in peers if peer not in out]
-    stop_review = RUN.get("mode") in ("diff", "chat")
+    stop_review = RUN.get("mode") in ("diff", "chat", "push")
     if use == "review":
         again = ROUND.get("peer") if stop_review and ROUND.get("round") else None
         if again in peers:  # a fix pass goes back to the reviewer that asked for it
@@ -1365,19 +1366,42 @@ def _upstream_reflog(cwd, upstream):
     return rows
 
 
+def _is_ancestor(cwd, ancestor, commit):
+    kept = run(["/usr/bin/git", "-C", cwd, "merge-base", "--is-ancestor", ancestor, commit], cwd=cwd, timeout=7)
+    return kept is not None and kept.returncode == 0
+
+
+def _empty_tree(cwd):
+    """The empty tree object for this repository, including SHA-256 checkouts."""
+    return _git_line(cwd, "hash-object", "-t", "tree", "/dev/null") or EMPTY_TREE
+
+
 def _before_session_pushes(cwd, upstream, after, since):
     """The upstream commit before this session's pushes, or "" when the branch was created then."""
     rows = _upstream_reflog(cwd, upstream)
-    if not rows or rows[-1][1] != after:
+    index = next((i for i in range(len(rows) - 1, -1, -1)
+                  if rows[i][1] == after and rows[i][3].startswith("update by push")), None)
+    if index is None:
         return ""
-    before = rows[-1][0]
-    for old, _new, stamp, subject in reversed(rows[:-1]):
+    before = rows[index][0]
+    for old, _new, stamp, subject in reversed(rows[:index]):
         if stamp < since or not subject.startswith("update by push"):
             break
         before = old
     if not before or set(before) == {"0"}:
         return ""
     return _git_line(cwd, "rev-parse", "--verify", "--quiet", before + "^{commit}")
+
+
+def _later_boundary(cwd, after, *candidates):
+    """The most recent ancestor of after among candidates, or ""."""
+    chosen = ""
+    for candidate in candidates:
+        if not candidate or candidate == after or not _is_ancestor(cwd, candidate, after):
+            continue
+        if not chosen or _is_ancestor(cwd, chosen, candidate):
+            chosen = candidate
+    return chosen
 
 
 def pushed_range(cwd, reviewed, since):
@@ -1387,23 +1411,22 @@ def pushed_range(cwd, reviewed, since):
     upstream = _git_line(cwd, "rev-parse", "--symbolic-full-name", "@{u}")
     if not upstream.startswith("refs/remotes/"):
         return None
-    entry = _git_line(cwd, "reflog", "show", "-1", "--date=unix", "--format=%gd%x09%H%x09%gs", upstream)
-    stamp, _, rest = entry.partition("\t")
-    after, _, how = rest.partition("\t")
-    moment = re.search(r"@\{(\d+)\}$", stamp)
-    if not moment or not how.startswith("update by push") or after == reviewed:
+    rows = _upstream_reflog(cwd, upstream)
+    after = None
+    for _old, new, stamp, subject in reversed(rows):
+        if stamp < since:
+            break
+        if subject.startswith("update by push"):
+            if new == reviewed:
+                return None
+            after = new
+            break
+    if not after:
         return None
-    if int(moment.group(1)) < since:
-        return None
-    if reviewed:
-        kept = run(["/usr/bin/git", "-C", cwd, "merge-base", "--is-ancestor", reviewed, after], cwd=cwd, timeout=7)
-        if kept is not None and kept.returncode == 0:
-            return reviewed, after
-    # The previous upstream tip is the base of a push to a branch that already existed,
-    # including the default branch. refs/remotes/<remote>/HEAD is not another branch, and
-    # excluding only the upstream leaves that alias in --remotes, which hides the push.
-    before = _before_session_pushes(cwd, upstream, after, since)
-    if before and before != after:
+    # Prefer the later of the last reviewed head and the tip before this session's pushes,
+    # so a fetch between reviews is not swept into the push diff.
+    before = _later_boundary(cwd, after, reviewed, _before_session_pushes(cwd, upstream, after, since))
+    if before:
         return before, after
     # A first push of a new branch, or one whose previous tip is gone: commits no other
     # remote branch holds. Remote HEAD aliases are not branches.
@@ -1417,7 +1440,7 @@ def pushed_range(cwd, reviewed, since):
     first = _git_line(cwd, "rev-list", "--reverse", after, "--not", *exclude, "--remotes")
     if not first:
         return None
-    return _git_line(cwd, "rev-parse", "--verify", "--quiet", first + "^") or EMPTY_TREE, after
+    return _git_line(cwd, "rev-parse", "--verify", "--quiet", first + "^") or _empty_tree(cwd), after
 
 
 def review_push(host, session, cwd, transcript):
@@ -1432,6 +1455,10 @@ def review_push(host, session, cwd, transcript):
         return None
     RUN.update(mode="push", head=span[1][:12])
     diff = safe_diff(cwd, *span)
+    if diff is None:
+        record(skip="could not read the push diff")
+        save_rounds(path, state)
+        return None
     if not diff.strip():
         record(skip="nothing in the push to review")
         save_rounds(path, {**state, "reviewed": span[1]})
@@ -1563,7 +1590,7 @@ def main(host):
         reviewer = PeerChain(host)
         blocked = review_hook.decide(
             event, PEER_NAMES[host], reviewer,
-            diff=lambda folder, before, after: safe_diff(folder, before, after, baseline, transcript))
+            diff=lambda folder, before, after: safe_diff(folder, before, after, baseline, transcript) or "")
         write_baseline(state, cwd)
         reviewed = reviewer.asked
         if blocked:
@@ -1576,8 +1603,13 @@ def main(host):
             # Nothing was pushed, so the turn is not held: the person gets the findings as a note.
             name, findings, _template = payload["reason"]
             save_rounds(rounds_file, dict(ROUND))
-            print(json.dumps({"systemMessage": f"Peer note from {name} on the last answer:\n"
-                              + "\n".join(f"- {item[:600]}" for item in findings[:6])}))
+            note = (f"Peer note from {name} on the last answer:\n"
+                    + "\n".join(f"- {item[:600]}" for item in findings[:6]))
+            # Cursor stop hooks ignore systemMessage, and followup_message would start another turn.
+            if host == "cursor":
+                print(note, file=sys.stderr)
+            else:
+                print(json.dumps({"systemMessage": note}))
             return
     if payload:
         name, findings, template = payload["reason"]
