@@ -213,9 +213,12 @@ def review_first_edit(host, event, cwd):
 
 
 def after_edit(host):
+    raw = sys.stdin.read()  # drain the event even when this hook will not review it
     if os.environ.get(peer.review_hook.NESTED_ENV) or os.environ.get("LLMJURY_CROSS_REVIEW") == "off":
         return
-    event = json.load(sys.stdin)
+    if peer.review_when() == "push":
+        return  # review waits for the push
+    event = json.loads(raw)
     # The native Cursor hook already reviews this edit.
     if host == "claude" and event.get("cursor_version"):
         return

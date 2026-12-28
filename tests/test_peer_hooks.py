@@ -1253,3 +1253,300 @@ def test_only_first_edit_refusals_are_reported_as_refused(repo, tmp_path, monkey
     assert logged(tmp_path)[-1]["skip"] == "answer too short to review"
     text = peer.report(1)
     assert "refused before review" not in text and "Not sent: answer too short to review 1." in text
+
+
+# Review after a push ("reviewWhen": "push"): nothing is reviewed until the session pushes.
+
+PUSH_CONFIG = {**OWNER_CONFIG, "reviewWhen": "push"}
+PUSH_COMMIT = ("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam")
+
+
+def old_transcript(path, prompt="Fix avg", answer=LONG_ANSWER):
+    """A transcript whose session began long before any push in the test."""
+    claude_transcript(path, prompt, answer)
+    path.write_text(json.dumps({"type": "summary", "timestamp": "2020-01-01T00:00:00.000Z"}) + "\n" + path.read_text())
+    return path
+
+
+def pushed_branch(repo, text, how="update by push"):
+    """Commit on a feature branch and move its remote-tracking ref the way a push (or fetch) does."""
+    head = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    if head != "feat":
+        git(repo, "update-ref", "-m", "fetch", "refs/remotes/origin/main", "HEAD")
+        git(repo, "checkout", "-qb", "feat")
+        git(repo, "config", "branch.feat.remote", "origin")
+        git(repo, "config", "branch.feat.merge", "refs/heads/feat")
+    (repo / "main.go").write_text(text)
+    git(repo, *PUSH_COMMIT, "change avg")
+    git(repo, "update-ref", "-m", how, "refs/remotes/origin/feat", "HEAD")
+
+
+def push_stop(repo, tmp_path, monkeypatch, capsys, session="p1"):
+    return run_stop(monkeypatch, capsys, "claude", {
+        "cwd": str(repo), "session_id": session, "transcript_path": str(old_transcript(tmp_path / "t.jsonl"))})
+
+
+def test_push_mode_leaves_unpushed_work_alone(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    calls = fake_peers(monkeypatch, {"codex": REJECT})
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    git(repo, *PUSH_COMMIT, "local only")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert calls == []
+
+
+def test_push_mode_reviews_each_pushed_head_once(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0] and "return 0" in seen[0]
+
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -2 }\n")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 2 and "return -2" in seen[1] and "return 0" not in seen[1]
+    assert [row["mode"] for row in logged(tmp_path) if row.get("peer")] == ["push", "push"]
+
+
+def test_push_mode_sends_findings_back_after_the_push(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    fake_peers(monkeypatch, {"codex": REJECT})
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    out = push_stop(repo, tmp_path, monkeypatch, capsys)
+    assert out["decision"] == "block" and "wrong sign" in out["reason"] and "pushed" in out["reason"]
+
+
+def test_push_mode_ignores_commits_that_arrived_by_fetch(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    calls = fake_peers(monkeypatch, {"codex": REJECT})
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n", how="fetch: fast-forward")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert calls == []
+
+
+def test_push_mode_ignores_a_push_from_before_the_session(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    calls = fake_peers(monkeypatch, {"codex": REJECT})
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    monkeypatch.setattr(peer, "session_started", lambda transcript: time.time() + 3600)
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert calls == []
+
+
+def test_push_mode_turns_an_answer_review_into_a_note(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", PUSH_CONFIG)
+    fake_peers(monkeypatch, {"codex": REJECT})
+    out = push_stop(repo, tmp_path, monkeypatch, capsys)
+    assert "decision" not in out and "wrong sign" in out["systemMessage"] and "Codex" in out["systemMessage"]
+
+
+def test_push_mode_has_no_first_edit_review(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", PUSH_CONFIG)
+    calls = fake_peers(monkeypatch, {"codex": REJECT})
+    (repo / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 2 }\n")
+    event = {"cwd": str(repo), "session_id": "s1", "tool_input": {"file_path": str(repo / "main.go")}}
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(event)))
+    monkeypatch.delenv("LLMJURY_NESTED", raising=False)
+    consult.after_edit("claude")
+    assert capsys.readouterr().out == "" and calls == []
+
+
+def cloned_default_branch(tmp_path, keep_head=True):
+    """A clone whose upstream is the default branch, as a normal git clone leaves it."""
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    git(seed, "init", "-q", "-b", "main")
+    (seed / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 0 }\n")
+    git(seed, "add", ".")
+    git(seed, *COMMIT, "init")
+    (seed / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return 1 }\n")
+    git(seed, *PUSH_COMMIT, "earlier")
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(seed, "remote", "add", "origin", str(remote))
+    git(seed, "push", "-q", "origin", "main")
+    git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    work = tmp_path / "work"
+    git(tmp_path, "clone", "-q", str(remote), str(work))
+    git(work, "remote", "set-url", "origin", "https://github.com/example-org/some-app.git")
+    git(work, "remote", "set-url", "--push", "origin", str(remote))
+    if not keep_head:
+        git(work, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    return work
+
+
+def push_default(work, value):
+    (work / "main.go").write_text(f"package main\n\nfunc avg(xs []int) int {{ return {value} }}\n")
+    git(work, *PUSH_COMMIT, "change avg")
+    git(work, "push", "-q", "origin", "main")
+
+
+def test_push_mode_reviews_a_push_to_the_default_branch(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    work = cloned_default_branch(tmp_path)
+    head = subprocess.run(["git", "symbolic-ref", "refs/remotes/origin/HEAD"], cwd=work, capture_output=True, text=True)
+    assert head.stdout.strip() == "refs/remotes/origin/main"
+    push_default(work, -1)
+    assert push_stop(work, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0] and "return 1" in seen[0] and "return 0" not in seen[0]
+
+    push_default(work, -2)
+    assert push_stop(work, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 2 and "return -2" in seen[1] and "return -1" in seen[1] and "return 1" not in seen[1]
+
+
+def test_push_mode_reviews_the_default_branch_when_origin_head_is_absent(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    work = cloned_default_branch(tmp_path, keep_head=False)
+    push_default(work, -1)
+    assert push_stop(work, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0] and "return 1" in seen[0] and "return 0" not in seen[0]
+
+
+def rev_parse(cwd, ref="HEAD"):
+    return subprocess.run(["git", "rev-parse", ref], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_push_mode_diff_starts_at_the_session_push_not_an_older_review(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    (repo / "notes.go").write_text("package main\n// landed by fetch\n")
+    git(repo, "add", "notes.go")
+    git(repo, *COMMIT, "teammate")
+    git(repo, "update-ref", "-m", "fetch: fast-forward", "refs/remotes/origin/feat", "HEAD")
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -2 }\n")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 2 and "return -2" in seen[1] and "landed by fetch" not in seen[1]
+
+
+def test_push_mode_reviews_a_push_after_a_later_fetch(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    pushed = rev_parse(repo)
+    (repo / "notes.go").write_text("package main\n// arrived after the push\n")
+    git(repo, "add", "notes.go")
+    git(repo, *COMMIT, "later fetch")
+    git(repo, "update-ref", "-m", "fetch: fast-forward", "refs/remotes/origin/feat", "HEAD")
+    git(repo, "reset", "-q", "--hard", pushed)
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0] and "arrived after the push" not in seen[0]
+
+
+def cursor_transcript(path, prompt, answer):
+    path.write_text("\n".join(json.dumps(line) for line in [
+        {"role": "user", "message": {"content": [{"type": "text", "text":
+            f"<timestamp>now</timestamp>\n<user_query>\n{prompt}\n</user_query>"}]}},
+        {"role": "assistant", "message": {"content": [{"type": "text", "text": answer}]}},
+    ]) + "\n")
+    return path
+
+
+def test_push_mode_cursor_answer_note_does_not_start_another_turn(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", PUSH_CONFIG)
+    fake_peers(monkeypatch, {"claude": REJECT})
+    transcript = cursor_transcript(tmp_path / "cursor.jsonl", "What does avg return?", LONG_ANSWER)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+        "status": "completed", "loop_count": 0, "workspace_roots": [str(repo)],
+        "conversation_id": "cur-push", "transcript_path": str(transcript)})))
+    monkeypatch.delenv("LLMJURY_NESTED", raising=False)
+    peer.main("cursor")
+    captured = capsys.readouterr()
+    assert "followup_message" not in captured.out
+    assert "wrong sign" in captured.err and "Claude" in captured.err
+
+
+def test_push_mode_first_edit_hook_drains_stdin(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", PUSH_CONFIG)
+    calls = fake_peers(monkeypatch, {"codex": REJECT})
+    event = {"cwd": str(repo), "session_id": "s1", "tool_input": {"file_path": str(repo / "main.go")}}
+    stdin = io.StringIO(json.dumps(event))
+    monkeypatch.setattr("sys.stdin", stdin)
+    monkeypatch.delenv("LLMJURY_NESTED", raising=False)
+    consult.after_edit("claude")
+    assert stdin.read() == ""
+    assert capsys.readouterr().out == "" and calls == []
+
+
+def test_push_mode_retries_when_the_push_diff_cannot_be_read(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    real = peer.safe_diff
+    monkeypatch.setattr(peer, "safe_diff", lambda *args, **kwargs: None)
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert seen == []
+    monkeypatch.setattr(peer, "safe_diff", real)
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0]
+
+
+def test_push_fix_pass_returns_to_the_same_reviewer(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    calls = fake_peers(monkeypatch, {"codex": REJECT, "cursor": APPROVE, "devin": APPROVE, "grok": APPROVE})
+    jev_calls = []
+
+    def jev(text, questions, timeout=20):
+        jev_calls.append(questions)
+        if len(jev_calls) == 1:
+            return None  # first push keeps the default chain, so Codex reviews
+        return {"answers": {"reviewer": {"choice": "cursor", "confidence": 0.99,
+                                         "probabilities": {"cursor": 0.99, "codex": 0.01}}},
+                "usage": {"cost": 0.00002}}
+
+    monkeypatch.setattr(peer, "jev_decide", jev)
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    first = run_stop(monkeypatch, capsys, "claude", {
+        "cwd": str(repo), "session_id": "p-fix",
+        "transcript_path": str(old_transcript(tmp_path / "t.jsonl")), "stop_hook_active": False})
+    assert first["decision"] == "block" and calls[0][0] == "codex"
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return 1 }\n")
+    run_stop(monkeypatch, capsys, "claude", {
+        "cwd": str(repo), "session_id": "p-fix",
+        "transcript_path": str(old_transcript(tmp_path / "t.jsonl")), "stop_hook_active": True})
+    assert [c[0] for c in calls] == ["codex", "codex"]
+
+
+def test_jev_skip_of_a_push_review_marks_the_head_reviewed(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    calls = fake_peers(monkeypatch, {"codex": REJECT})
+    sure = {"choice": "skip", "confidence": 0.95, "probabilities": {"skip": 0.97, "review": 0.01}}
+    monkeypatch.setattr(peer, "jev_decide", lambda text, questions, timeout=20: {
+        "answers": {"review_needed": sure}, "usage": {"cost": 0.00002}})
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert calls == []
+    assert logged(tmp_path)[-1]["skip"] == "JEV judged no review needed"
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert calls == []
+    assert [row.get("skip") for row in logged(tmp_path) if row.get("skip") == "JEV judged no review needed"] == [
+        "JEV judged no review needed"]
+
+
+def test_sha256_root_push_is_reviewed_against_the_empty_tree(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(peer, "CONFIG", home / ".config" / "llmjury" / "peer-review.json")
+    write_config(home, {**PUSH_CONFIG, "chatReview": False})
+    seen = capture_diffs(monkeypatch)
+    root = tmp_path / "sha256"
+    root.mkdir()
+    git(root, "init", "-q", "--object-format=sha256", "-b", "main")
+    git(root, "remote", "add", "origin", "https://github.com/example-org/some-app.git")
+    (root / "main.go").write_text("package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    git(root, "add", ".")
+    git(root, *COMMIT, "init")
+    git(root, "update-ref", "-m", "update by push", "refs/remotes/origin/main", "HEAD")
+    git(root, "config", "branch.main.remote", "origin")
+    git(root, "config", "branch.main.merge", "refs/heads/main")
+    empty = subprocess.run(["git", "hash-object", "-t", "tree", "/dev/null"], cwd=root,
+                           capture_output=True, text=True, check=True).stdout.strip()
+    assert len(empty) == 64
+    assert push_stop(root, tmp_path, monkeypatch, capsys) is None
+    assert len(seen) == 1 and "return -1" in seen[0]
