@@ -1513,6 +1513,22 @@ def test_push_fix_pass_returns_to_the_same_reviewer(repo, tmp_path, monkeypatch,
     assert [c[0] for c in calls] == ["codex", "codex"]
 
 
+def test_jev_skip_of_a_push_review_marks_the_head_reviewed(repo, tmp_path, monkeypatch, capsys):
+    write_config(tmp_path / "home", {**PUSH_CONFIG, "chatReview": False})
+    calls = fake_peers(monkeypatch, {"codex": REJECT})
+    sure = {"choice": "skip", "confidence": 0.95, "probabilities": {"skip": 0.97, "review": 0.01}}
+    monkeypatch.setattr(peer, "jev_decide", lambda text, questions, timeout=20: {
+        "answers": {"review_needed": sure}, "usage": {"cost": 0.00002}})
+    pushed_branch(repo, "package main\n\nfunc avg(xs []int) int { return -1 }\n")
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert calls == []
+    assert logged(tmp_path)[-1]["skip"] == "JEV judged no review needed"
+    assert push_stop(repo, tmp_path, monkeypatch, capsys) is None
+    assert calls == []
+    assert [row.get("skip") for row in logged(tmp_path) if row.get("skip") == "JEV judged no review needed"] == [
+        "JEV judged no review needed"]
+
+
 def test_sha256_root_push_is_reviewed_against_the_empty_tree(tmp_path, monkeypatch, capsys):
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))

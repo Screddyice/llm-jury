@@ -1239,6 +1239,7 @@ def ask_chain(author, use, instructions, content, attempts=1, summary=None):
     """(peer, answer) from the first peer in the author's chain that answers usably."""
     tried, started = [], time.time()
     RUN.pop("route", None)  # the consult server runs many asks in one process
+    LAST.pop("skipped", None)
     budget = RUN.get("budget")
     peers = chain(author, use)
     out = outages(started)
@@ -1256,7 +1257,7 @@ def ask_chain(author, use, instructions, content, attempts=1, summary=None):
                                 may_skip=stop_review and not ROUND.get("round"))
             if skip:
                 record(skip="JEV judged no review needed")
-                LAST.update(tried=[], peer=None)
+                LAST.update(tried=[], peer=None, skipped=True)
                 return None, None
     for peer in peers:
         if budget and time.time() - started > budget:
@@ -1492,6 +1493,8 @@ class PeerChain:
                    f"{task.strip()[:2000]}\nPATCH (start):\n{diff[:8000]}")
         peer, answer = ask_chain(self.author, self.use, REVIEW_INSTRUCTIONS, with_earlier(diff), summary=summary)
         if answer is None:
+            if LAST.get("skipped"):
+                return ReviewResult("approve", "JEV judged no review needed.", [], self.name)
             return ReviewResult("error", "No peer was available.", [], self.name)
         self.name = PEER_NAMES[peer]
         findings = new_findings([item[:1600] for item in answer["findings"]][:12])
